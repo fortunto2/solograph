@@ -5,6 +5,7 @@
 
 mod aliases;
 mod brain;
+mod bridge;
 mod cli;
 mod deps;
 mod english;
