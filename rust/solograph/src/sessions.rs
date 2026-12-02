@@ -691,22 +691,11 @@ impl SessionSearch {
         // its word from the first (fts/spell.rs); a session that holds the words as
         // written, typos and all ("придуматьк"), stays first.
         let fixed = self.respelt(query);
-        let bridged = crate::bridge::expand(query);
-        let mut passes: Vec<String> = Vec::new();
-        // The Russian words in English too (bridge.rs): every word in either
-        // language leads, since it holds every session the plain pass would.
-        if let Some((all, _)) = &bridged {
-            passes.push(all.clone());
-        }
-        passes.push(crate::text::all_terms(query));
+        let mut passes = vec![crate::text::all_terms(query)];
         if let Some(q) = &fixed {
             passes.push(crate::text::all_terms_either(query, q));
         }
-        let mut any = any_word(query, fixed.as_deref());
-        if let Some((_, wide)) = &bridged {
-            any = crate::text::union(&any, wide);
-        }
-        passes.push(any);
+        passes.push(any_word(query, fixed.as_deref()));
         passes.dedup();
         let mut hits: Vec<Map<String, Value>> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();

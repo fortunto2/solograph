@@ -690,28 +690,3 @@ fn a_session_prefix_is_literal_not_a_pattern() {
     assert!(s.read("a_c", "векторы", 3).unwrap()["error"].is_string());
     assert_eq!(s.read("abc", "векторы", 3).unwrap()["session_id"], "abc123");
 }
-
-#[test]
-fn a_russian_question_finds_the_english_session_and_names_cross_over() {
-    let t = tempfile::tempdir().unwrap();
-    let mut s = search(t.path());
-    transcript(
-        &proj(t.path()).join("en.jsonl"),
-        "Alice asked for the website call transcript",
-        "Done.",
-    );
-    transcript(
-        &proj(t.path()).join("other.jsonl"),
-        "tune the audio compressor",
-        "Done.",
-    );
-    // Every word has an English counterpart or is a name: the session holding
-    // them in English is found by the Russian question.
-    let out = s
-        .search("Алиса сайт звонок транскрипт", 5, None, None)
-        .unwrap();
-    assert_eq!(ids(&out).first().map(String::as_str), Some("en"));
-    // English queries are not expanded: the same words in Russian find nothing.
-    let none = s.search("compressor", 5, None, None).unwrap();
-    assert_eq!(ids(&none), ["other"]);
-}
