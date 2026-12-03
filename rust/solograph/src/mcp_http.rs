@@ -107,11 +107,8 @@ pub async fn serve(port: u16) -> Result<()> {
     let hosts = hosts();
     let config = StreamableHttpServerConfig::default().with_allowed_hosts(hosts.clone());
     let write = write_enabled();
-    let handler = if write {
-        crate::server::Solograph::new()
-    } else {
-        crate::server::Solograph::read_only()
-    };
+    // Never the mail index here, write or not: see Solograph::remote.
+    let handler = crate::server::Solograph::remote(write);
     let mcp = StreamableHttpService::new(
         move || Ok(handler.clone()),
         LocalSessionManager::default().into(),

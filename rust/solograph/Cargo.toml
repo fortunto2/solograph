@@ -1,6 +1,6 @@
 [package]
 name = "solograph"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 description = "Solograph core: MCP server and search indexes over SQLite FTS5"
 license = "MIT"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"
 memchr = "2"
@@ -43,6 +44,7 @@ tree-sitter-rust = "=0.24.2"
 tree-sitter-sequel = "=0.3.11"
 tree-sitter-swift = "=0.7.3"
 tree-sitter-typescript = "=0.23.2"
+ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3"

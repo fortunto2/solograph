@@ -222,3 +222,55 @@ fn every_tool_answers() {
         .is_empty()
     );
 }
+
+/// mail_search is listed only once a mail index exists, answers over stdio, and
+/// is never offered by the read-only server other machines reach.
+#[test]
+fn mail_search_appears_with_the_index() {
+    let t = tempfile::tempdir().unwrap();
+    let mut env = fixture(t.path());
+    let db = t.path().join("mail/mail.db");
+    env.push(("SOLOGRAPH_MAIL_DB", db.display().to_string()));
+    let tools = |c: &mut Client| -> Vec<String> {
+        c.rpc("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut c = Client::start(&env);
+    assert!(!tools(&mut c).contains(&"mail_search".to_string()));
+    drop(c);
+
+    // `mail status` opens (creates) the index; the accounts file may be empty.
+    let accounts = t.path().join("accounts.toml");
+    std::fs::write(&accounts, "[accounts]\n").unwrap();
+    env.push(("SOLOGRAPH_MAIL_ACCOUNTS", accounts.display().to_string()));
+    let st = Command::new(env!("CARGO_BIN_EXE_solograph"))
+        .args(["mail", "status", "--json"])
+        .envs(env.iter().map(|(k, v)| (*k, v)))
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    assert!(db.exists());
+
+    let mut c = Client::start(&env);
+    assert!(tools(&mut c).contains(&"mail_search".to_string()));
+    assert!(
+        list(&c.call(
+            "mail_search",
+            json!({"query": "invoice from:acme newer_than:7d"})
+        ))
+        .is_empty()
+    );
+    let r = c.rpc(
+        "tools/call",
+        json!({"name": "mail_search", "arguments": {"thread_id": "nope"}}),
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
+}

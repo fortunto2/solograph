@@ -154,6 +154,28 @@ pub struct SourceSearchArgs {
     n_results: usize,
 }
 
+fn ten() -> usize {
+    10
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MailSearchArgs {
+    /// Words plus Gmail operators: from: to: label: in: is: has:attachment after:YYYY-MM-DD
+    /// before: newer_than:7d older_than: account: (e.g. "invoice from:acme newer_than:30d")
+    #[serde(default)]
+    query: String,
+    /// Only this mailbox (an account name from `solograph mail status`)
+    #[serde(default, deserialize_with = "lenient::filter")]
+    account: Option<String>,
+    /// A thread id or message id from a result: read that whole thread, bodies included,
+    /// instead of searching
+    #[serde(default, deserialize_with = "lenient::filter")]
+    thread_id: Option<String>,
+    /// Number of results (default 10)
+    #[serde(default = "ten", deserialize_with = "lenient::usize")]
+    n_results: usize,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct CaptureArgs {
     /// What it is about, in the words someone would search for it by
@@ -192,6 +214,10 @@ text itself would contain, and try the other language when nothing comes back.";
 const BRAIN_INSTRUCTIONS: &str = "This KB is a brain: call brain_start once before work on the user's \
 projects, notes, decisions, tasks or clients (the map of what lives where), and capture to leave \
 a decision, finding or handoff for later sessions and other agents.";
+
+/// Added when a mail index exists.
+const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (Gmail operators work). \
+Read-only: act on the returned message ids with gws.";
 
 /// Loads with the session instead of behind tool search (Claude Code's `anthropic/alwaysLoad`):
 /// the two that answer "what did we do before", and the brain's entry and write path, which an
@@ -277,35 +303,44 @@ fn registry_path() -> Option<PathBuf> {
 
 impl Solograph {
     pub fn new() -> Self {
-        Self::with(true)
+        Self::with(true, true)
     }
 
-    /// The same server without its one write, `capture`: for a transport other machines
-    /// reach (`mcp-http`), where reading is the use and a write is a decision to make.
-    pub fn read_only() -> Self {
-        Self::with(false)
+    /// The server for a transport other machines reach (`mcp-http`): `capture` only
+    /// when `write`, and never `mail_search`, since a mailbox is not something to
+    /// serve off this machine (decided 4 Dec 2026).
+    pub fn remote(write: bool) -> Self {
+        Self::with(write, false)
     }
 
-    fn with(write: bool) -> Self {
+    fn with(write: bool, local: bool) -> Self {
         Self {
             kb: Default::default(),
             sessions: Default::default(),
             sources: Default::default(),
             portfolio: Default::default(),
-            tool_router: Self::router(crate::brain::detect().is_some(), write),
+            tool_router: Self::router(
+                crate::brain::detect().is_some(),
+                write,
+                local && crate::mail::db_path().exists(),
+            ),
         }
     }
 
     /// The tools this KB offers: the brain's two only when it has a `brain:` section,
     /// so a KB without one (another profile, a client's) never lists them; `capture`
     /// only when writes are allowed.
-    fn router(brain: bool, write: bool) -> ToolRouter<Self> {
+    fn router(brain: bool, write: bool, mail: bool) -> ToolRouter<Self> {
         let mut r = Self::tool_router();
         if !brain {
             r.remove_route("brain_start");
         }
         if !brain || !write {
             r.remove_route("capture");
+        }
+        // Mail only where the index exists, and only on stdio (see `remote`).
+        if !mail {
+            r.remove_route("mail_search");
         }
         r
     }
@@ -517,6 +552,19 @@ impl Solograph {
     }
 
     #[tool(
+        description = "Search the user's Gmail boxes: a local index, offline, synced by `solograph mail sync`.\n\nWords plus Gmail's operators (from: to: label: in: is:unread has:attachment\nafter:YYYY-MM-DD before: newer_than:7d account:). Words are BM25 over Russian and English\nstems, every word first, any word if that finds nothing; operators alone list the newest.\nEach hit has the Gmail message `id`, `thread_id`, account, date, from, subject, labels and a\nsnippet. With `thread_id` (a thread or message id): the whole thread, bodies included.\nRead-only: to label, archive or reply, pass the ids to gws (batchModify)."
+    )]
+    async fn mail_search(
+        &self,
+        Parameters(a): Parameters<MailSearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || Self::mail(&a))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_search panicked: {e}")));
+        Ok(answer("mail_search", out))
+    }
+
+    #[tool(
         meta = always_load(),
         description = "Start here before work that touches the user's projects, notes, decisions, tasks or\nclients: the map of their shared memory (the brain). What lives where, which tool or\nfile answers what, how to write back, and today's state. One call per session; it is\nshort. Offered only when the knowledge base has a `brain:` section."
     )]
@@ -560,6 +608,18 @@ impl Solograph {
 }
 
 impl Solograph {
+    fn mail(a: &MailSearchArgs) -> Result<Value> {
+        let path = crate::mail::db_path();
+        if let Some(id) = &a.thread_id {
+            let store = crate::mail::store::Store::open(&path)?;
+            return store.thread(id, a.account.as_deref());
+        }
+        if a.query.trim().is_empty() {
+            anyhow::bail!("mail_search needs a query or a thread_id");
+        }
+        crate::mail::search_at(&path, &a.query, a.account.as_deref(), a.n_results).map(Value::Array)
+    }
+
     fn with_portfolio<T>(&self, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result<T> {
         with(&self.portfolio, || Portfolio::open(None), f)
     }
@@ -618,10 +678,15 @@ impl ServerHandler for Solograph {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("solograph", env!("CARGO_PKG_VERSION")))
-            .with_instructions(if crate::brain::detect().is_some() {
-                format!("{INSTRUCTIONS}\n{BRAIN_INSTRUCTIONS}")
-            } else {
-                INSTRUCTIONS.to_string()
+            .with_instructions({
+                let mut text = INSTRUCTIONS.to_string();
+                if self.tool_router.has_route("mail_search") {
+                    text = format!("{text}\n{MAIL_INSTRUCTIONS}");
+                }
+                if crate::brain::detect().is_some() {
+                    text = format!("{text}\n{BRAIN_INSTRUCTIONS}");
+                }
+                text
             })
     }
 }
@@ -633,7 +698,7 @@ mod tests {
     use super::{KbSearchArgs, ProjectInfoArgs, Solograph, SymbolSearchArgs};
 
     fn tools(brain: bool, write: bool) -> Vec<String> {
-        let mut t: Vec<String> = Solograph::router(brain, write)
+        let mut t: Vec<String> = Solograph::router(brain, write, false)
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())
@@ -652,6 +717,23 @@ mod tests {
         );
         assert!(has(true, false, "brain_start") && has(true, false, "kb_search"));
         assert!(!has(false, true, "capture") && !has(false, true, "brain_start"));
+    }
+
+    #[test]
+    fn mail_is_offered_on_stdio_only() {
+        let has = |r: rmcp::handler::server::router::tool::ToolRouter<Solograph>| {
+            r.has_route("mail_search")
+        };
+        assert!(has(Solograph::router(false, true, true)));
+        assert!(!has(Solograph::router(false, true, false)));
+        for write in [true, false] {
+            assert!(
+                !Solograph::remote(write)
+                    .tool_router
+                    .has_route("mail_search"),
+                "mcp-http never serves mail, whatever SOLOGRAPH_MCP_WRITE says"
+            );
+        }
     }
 
     #[test]

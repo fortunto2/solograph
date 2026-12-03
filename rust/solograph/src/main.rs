@@ -13,6 +13,7 @@ mod git;
 mod hook;
 mod http;
 mod kb;
+mod mail;
 mod mcp_http;
 mod paths;
 mod portfolio;
@@ -63,6 +64,8 @@ Usage:
   solograph sources list | tags [-s SRC] | related VIDEO [-s SRC]
   solograph explain PROJECT | deps PROJECT | stats | shared [PACKAGE]
   solograph dupes [NAME] [-p P] [--min N] [-n N] [--show N]   names defined in several places
+  solograph mail login|sync|search|thread|people|status   a local read-only index of
+                                         Gmail boxes (`solograph mail --help`)
   solograph usage [--days N]             what agents asked over MCP and the hook decided:
                                          calls per tool, what found nothing, the slowest
                                          (the log: usage/ next to the portfolio store)
@@ -282,6 +285,7 @@ fn main() -> ExitCode {
         }),
         Some("sync-sessions") => parsed().and_then(|a| sync_sessions(&a)),
         Some("index-kb") => parsed().and_then(|a| index_kb(&a)),
+        Some("mail") => mail::cli::run(rest),
         // Debugging aid, not in the usage text: stems of stdin words, one per line,
         // the way queries are stemmed — for checking against Python's snowballstemmer.
         Some("stems") => {

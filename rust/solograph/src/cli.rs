@@ -34,6 +34,8 @@ const VALUED: &[(&str, &[&str])] = &[
     ("scope", &["--scope"]),
     ("only", &["--only"]),
     ("days", &["--days"]),
+    ("account", &["-a", "--account"]),
+    ("workers", &["--workers"]),
 ];
 /// Switches. `--deep` and `--incremental` are accepted and ignored: post-commit
 /// hooks installed in client repos still pass them.
@@ -95,7 +97,7 @@ impl Args {
         self.switches.contains(name)
     }
 
-    fn num(&self, name: &str, default: usize) -> Result<usize> {
+    pub fn num(&self, name: &str, default: usize) -> Result<usize> {
         self.val(name).map_or(Ok(default), |v| {
             v.parse()
                 .with_context(|| format!("--{name} must be a number, got {v}"))
@@ -108,12 +110,12 @@ impl Args {
 
     /// Every positional word from `i` on, as one query: `symbols montage profile`
     /// used to search "montage" alone (review, 28 Oct 2026).
-    fn words(&self, i: usize, what: &str) -> Result<String> {
+    pub fn words(&self, i: usize, what: &str) -> Result<String> {
         self.arg(i, what)?;
         Ok(self.pos[i..].join(" "))
     }
 
-    fn arg(&self, i: usize, what: &str) -> Result<&str> {
+    pub fn arg(&self, i: usize, what: &str) -> Result<&str> {
         self.pos
             .get(i)
             .map(String::as_str)
