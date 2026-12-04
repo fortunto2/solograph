@@ -216,8 +216,12 @@ projects, notes, decisions, tasks or clients (the map of what lives where), and 
 a decision, finding or handoff for later sessions and other agents.";
 
 /// Added when a mail index exists.
-const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (Gmail operators work). \
-Read-only: act on the returned message ids with gws.";
+const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (Gmail operators work); \
+mail_people: correspondents; mail_graph: a person's contacts, first contact, or the chain between two; \
+mail_inbox: what matters now and a plan for the rest. Read-only: act on the returned message ids with gws.";
+
+/// The mail tools (solomail's four), served together: only where the index exists, only on stdio.
+const MAIL_TOOLS: [&str; 4] = ["mail_search", "mail_people", "mail_graph", "mail_inbox"];
 
 /// Loads with the session instead of behind tool search (Claude Code's `anthropic/alwaysLoad`):
 /// the two that answer "what did we do before", and the brain's entry and write path, which an
@@ -340,7 +344,9 @@ impl Solograph {
         }
         // Mail only where the index exists, and only on stdio (see `remote`).
         if !mail {
-            r.remove_route("mail_search");
+            for t in MAIL_TOOLS {
+                r.remove_route(t);
+            }
         }
         r
     }
@@ -572,6 +578,52 @@ impl Solograph {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
+        description = "People in the user's mail: how many messages each wrote to the user, how many the user sent them, threads where both wrote, the last date. Filter by part of a name or address. Local index, read-only."
+    )]
+    async fn mail_people(
+        &self,
+        Parameters(a): Parameters<solomail::mcp::PeopleArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            solomail::mcp::people(a.filter.as_deref(), a.account.as_deref(), a.n_results)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_people panicked: {e}")));
+        Ok(answer("mail_people", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "The people graph of the user's mail: for a person (address, part of one, or a name), whom they correspond with (messages each way, first and last date) and their first contact (the first message they appear in, who wrote it, who was copied: usually the introduction). With `path_to`: the shortest chain of people between the two, each hop with the message that links it. Local, read-only."
+    )]
+    async fn mail_graph(
+        &self,
+        Parameters(a): Parameters<solomail::mcp::GraphArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            solomail::mcp::graph(&a.person, a.path_to.as_deref(), a.n_results)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_graph panicked: {e}")));
+        Ok(answer("mail_graph", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "What matters in the user's inbox now, and a plan for the rest: important messages (from people the user writes to, threads they answered, important labels), then groups (promotions, social, notifications, old, senders to unsubscribe from) with a suggested action each. Read-only: to act, the user runs `solomail apply <group> --yes`; ask them first."
+    )]
+    async fn mail_inbox(
+        &self,
+        Parameters(a): Parameters<solomail::mcp::InboxArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || solomail::mcp::inbox(a.days))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_inbox panicked: {e}")));
+        Ok(answer("mail_inbox", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         meta = always_load(),
         description = "Start here before work that touches the user's projects, notes, decisions, tasks or\nclients: the map of their shared memory (the brain). What lives where, which tool or\nfile answers what, how to write back, and today's state. One call per session; it is\nshort. Offered only when the knowledge base has a `brain:` section."
     )]
@@ -755,7 +807,7 @@ mod tests {
     fn every_served_tool_is_annotated() {
         // Everything on: the same list tools/list returns on stdio with a brain and mail.
         let served = Solograph::router(true, true, true).list_all();
-        assert_eq!(served.len(), 8, "a new tool: annotate it, then bump this");
+        assert_eq!(served.len(), 11, "a new tool: annotate it, then bump this");
         let gaps = annotation_gaps(&served);
         assert!(gaps.is_empty(), "{gaps:#?}");
     }
@@ -795,13 +847,26 @@ mod tests {
         };
         assert!(has(Solograph::router(false, true, true)));
         assert!(!has(Solograph::router(false, true, false)));
+        let names = |r: rmcp::handler::server::router::tool::ToolRouter<Solograph>| {
+            r.list_all()
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let with = names(Solograph::router(false, true, true));
+        let without = names(Solograph::router(false, true, false));
+        for t in super::MAIL_TOOLS {
+            assert!(with.iter().any(|n| n == t), "{t} served with the index");
+            assert!(!without.iter().any(|n| n == t), "{t} hidden without it");
+        }
         for write in [true, false] {
-            assert!(
-                !Solograph::remote(write)
-                    .tool_router
-                    .has_route("mail_search"),
-                "mcp-http never serves mail, whatever SOLOGRAPH_MCP_WRITE says"
-            );
+            let remote = Solograph::remote(write).tool_router;
+            for t in super::MAIL_TOOLS {
+                assert!(
+                    !remote.has_route(t),
+                    "mcp-http never serves {t}, whatever SOLOGRAPH_MCP_WRITE says"
+                );
+            }
         }
     }
 

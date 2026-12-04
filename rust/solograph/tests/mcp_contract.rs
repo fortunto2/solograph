@@ -266,7 +266,16 @@ fn mail_search_appears_with_the_index() {
     assert!(db.exists());
 
     let mut c = Client::start(&env);
-    assert!(tools(&mut c).contains(&"mail_search".to_string()));
+    let listed = tools(&mut c);
+    for t in ["mail_search", "mail_people", "mail_graph", "mail_inbox"] {
+        assert!(listed.contains(&t.to_string()), "{t} in {listed:?}");
+    }
+    assert!(list(&c.call("mail_people", json!({"filter": "acme"}))).is_empty());
+    let inbox = c.rpc(
+        "tools/call",
+        json!({"name": "mail_inbox", "arguments": {"days": "3"}}),
+    );
+    assert_ne!(inbox["result"]["isError"], true, "{inbox}");
     assert!(
         list(&c.call(
             "mail_search",

@@ -125,7 +125,7 @@ solograph mail search "invoice from:acme newer_than:30d"   # = solomail search .
 solograph mail sync                                         # = solomail sync
 ```
 
-The MCP tool `mail_search` is listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. Setup, accounts, tokens and how sync works: solomail's README.
+The MCP tools `mail_search`, `mail_people`, `mail_graph` and `mail_inbox` (solomail's four, all read-only) are listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. Setup, accounts, tokens and how sync works: solomail's README.
 
 ### How the indexes behave
 
