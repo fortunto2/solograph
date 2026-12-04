@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "solograph"
-version = "0.23.3"
+version = "0.23.4"
 dependencies = [
  "anyhow",
  "axum",

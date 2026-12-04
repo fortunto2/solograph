@@ -439,6 +439,7 @@ impl Default for Solograph {
 #[tool_router]
 impl Solograph {
     #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Search the user's notes and wiki: markdown files with YAML frontmatter.\n\nBM25 over Russian and English stems; title, then summary and tags, then body, in that\norder of weight. A Russian word also searches the English terms the KB's alias table\nlists, and a typo is respelt. Edits are picked up on every call. `score` is BM25:\nhigher is better, comparable only within one answer.",
         meta = always_load()
     )]
@@ -468,6 +469,7 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Search past Claude Code sessions, every prompt and answer: \"how did we do X\",\n\"what did we decide about Y\", a command, path or id used before.\n\nBM25 over Russian and English stems, a typo respelt. Matching is lexical: use the words\nthe conversation would have used, and the other language if nothing comes back. The\nsession you are in is left out. Sessions Claude Code deleted from disk (it keeps 30\ndays) are still here, marked `transcript: deleted`. To read a result further, call again\nwith its `session_id`: the passages of that session that match `query`.",
         meta = always_load()
     )]
@@ -493,6 +495,7 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Find where something is defined, across every project in the portfolio.\n\nSearches function, class and protocol names by their words: \"montage profile\"\nfinds resolve_montage_profile and MontageProfile. All words rank above some\nwords; an exact name comes first. Returns project, file:line and kind.\nInside one repo, Grep answers more (callers, usages)."
     )]
     async fn symbol_search(
@@ -511,6 +514,7 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "The user's projects. With `name`: that project's registry entry (path, status,\nlast commit) and what it is made of (stack, languages, directory layers, dependencies,\nthe files with the most definitions). With `package`: every project using a package\nmatching it. With neither: all projects with their stacks, portfolio counts, and the\npackages most projects share."
     )]
     async fn project_info(
@@ -528,6 +532,7 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Search indexed external sources: YouTube talks, Telegram, ProductHunt, TrustMRR.\n\nBM25 with Russian and English stems; use the words the content would use. YouTube\nhits are the best transcript chunk per video, with chapter, timecode and a URL that\nopens at that moment. `score` is BM25 (ProductHunt upvotes add up to 15%). With\n`related` instead of a query: videos sharing that video's topics. With neither: the\nsources with their counts and topics."
     )]
     async fn source_search(
@@ -552,6 +557,7 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Search the user's Gmail boxes: a local index, offline, synced by `solograph mail sync`.\n\nWords plus Gmail's operators (from: to: label: in: is:unread has:attachment\nafter:YYYY-MM-DD before: newer_than:7d account:). Words are BM25 over Russian and English\nstems, every word first, any word if that finds nothing; operators alone list the newest.\nEach hit has the Gmail message `id`, `thread_id`, account, date, from, subject, labels and a\nsnippet. With `thread_id` (a thread or message id): the whole thread, bodies included.\nRead-only: to label, archive or reply, pass the ids to gws (batchModify)."
     )]
     async fn mail_search(
@@ -565,6 +571,7 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         meta = always_load(),
         description = "Start here before work that touches the user's projects, notes, decisions, tasks or\nclients: the map of their shared memory (the brain). What lives where, which tool or\nfile answers what, how to write back, and today's state. One call per session; it is\nshort. Offered only when the knowledge base has a `brain:` section."
     )]
@@ -582,6 +589,12 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         meta = always_load(),
         description = "Write a note into the user's shared memory (the brain), so later sessions and other\nagents find it: a decision with its reason, a finding, a handoff to another agent, an\nidea. Append-only: one new file in the inbox, never an edit of an existing one, signed\nwith the client that wrote it. One subject per note; kb_search finds it at once."
     )]
@@ -714,6 +727,65 @@ mod tests {
         );
         assert!(has(true, false, "brain_start") && has(true, false, "kb_search"));
         assert!(!has(false, true, "capture") && !has(false, true, "brain_start"));
+    }
+
+    /// What a client cannot rely on in `tools`: a tool with no annotations (the spec
+    /// then reads it as destructive, and some clients prompt only on an explicit
+    /// `destructiveHint: true`), no `readOnlyHint`, or a writer without an explicit
+    /// `destructiveHint`.
+    fn annotation_gaps(tools: &[rmcp::model::Tool]) -> Vec<String> {
+        tools
+            .iter()
+            .filter_map(|t| {
+                let gap = match &t.annotations {
+                    None => "no annotations",
+                    Some(a) if a.read_only_hint.is_none() => "no readOnlyHint",
+                    Some(a) if a.read_only_hint == Some(false) && a.destructive_hint.is_none() => {
+                        "writes but no explicit destructiveHint"
+                    }
+                    Some(a) if a.open_world_hint.is_none() => "no openWorldHint",
+                    Some(_) => return None,
+                };
+                Some(format!("{}: {gap}", t.name))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_served_tool_is_annotated() {
+        // Everything on: the same list tools/list returns on stdio with a brain and mail.
+        let served = Solograph::router(true, true, true).list_all();
+        assert_eq!(served.len(), 8, "a new tool: annotate it, then bump this");
+        let gaps = annotation_gaps(&served);
+        assert!(gaps.is_empty(), "{gaps:#?}");
+    }
+
+    #[test]
+    fn annotation_gaps_sees_a_missing_or_partial_annotation() {
+        use rmcp::model::{Tool, ToolAnnotations};
+        let schema = std::sync::Arc::new(serde_json::Map::new());
+        let tool = |name: &'static str, a: Option<ToolAnnotations>| {
+            let t = Tool::new(name, "", schema.clone());
+            match a {
+                Some(a) => t.with_annotations(a),
+                None => t,
+            }
+        };
+        let read = ToolAnnotations::new().read_only(true).open_world(false);
+        let writer = ToolAnnotations::new().read_only(false).open_world(false);
+        let gaps = annotation_gaps(&[
+            tool("bare", None),
+            tool("writer", Some(writer.clone())),
+            tool("reader", Some(read)),
+            tool("safe_writer", Some(writer.destructive(false))),
+        ]);
+        assert_eq!(
+            gaps,
+            [
+                "bare: no annotations",
+                "writer: writes but no explicit destructiveHint"
+            ]
+        );
     }
 
     #[test]

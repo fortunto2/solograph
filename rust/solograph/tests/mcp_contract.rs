@@ -142,6 +142,12 @@ fn every_tool_answers() {
 
     let mut c = Client::start(&env);
     let listed = c.rpc("tools/list", json!({}))["result"]["tools"].clone();
+    for t in listed.as_array().unwrap() {
+        // Every tool here reads: a client must see it say so, not fall back to the
+        // spec default (destructive). The full rule is server::tests::every_served_tool_is_annotated.
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+        assert_eq!(t["annotations"]["openWorldHint"], false, "{t}");
+    }
     let mut got: Vec<&str> = listed
         .as_array()
         .unwrap()
