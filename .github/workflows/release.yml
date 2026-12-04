@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             asset: solograph-macos-arm64
           # 22.04 for an older glibc floor: a binary built on the newest runner
           # does not start on a machine a release or two behind.
