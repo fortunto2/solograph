@@ -43,6 +43,9 @@ pub struct Options {
     /// Stop after this many fetches; the rest stays queued for the next run.
     pub limit: Option<usize>,
     pub progress: bool,
+    /// At most this many message gets per second, all workers together: room
+    /// left in a per-user quota the account's gws shares with this.
+    pub rate: Option<f64>,
 }
 
 impl Default for Options {
@@ -51,6 +54,7 @@ impl Default for Options {
             workers: 8,
             limit: None,
             progress: false,
+            rate: None,
         }
     }
 }
@@ -302,7 +306,7 @@ fn drain(
         if batch.is_empty() {
             return Ok(());
         }
-        let got = fetch(api, &batch, opt.workers.max(1));
+        let got = fetch(api, &batch, opt.workers.max(1), opt.rate);
         let tx = store.db.transaction()?;
         let mut first_err = None;
         let mut ok = 0;
@@ -347,8 +351,29 @@ fn drain(
     }
 }
 
-fn fetch(api: &dyn Gmail, batch: &[(String, bool)], workers: usize) -> Vec<Fetched> {
+fn fetch(
+    api: &dyn Gmail,
+    batch: &[(String, bool)],
+    workers: usize,
+    rate: Option<f64>,
+) -> Vec<Fetched> {
     let next = AtomicUsize::new(0);
+    // Each get takes the next free slot `gap` apart, shared by all workers.
+    let gap = rate
+        .filter(|r| *r > 0.0)
+        .map(|r| std::time::Duration::from_secs_f64(1.0 / r));
+    let slot = std::sync::Mutex::new(std::time::Instant::now());
+    let pace = || {
+        if let Some(gap) = gap {
+            let at = {
+                let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let at = (*s).max(std::time::Instant::now());
+                *s = at + gap;
+                at
+            };
+            std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+        }
+    };
     let mut out: Vec<Fetched> = Vec::with_capacity(batch.len());
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers.min(batch.len()))
@@ -360,6 +385,7 @@ fn fetch(api: &dyn Gmail, batch: &[(String, bool)], workers: usize) -> Vec<Fetch
                         let Some((id, labels_only)) = batch.get(i) else {
                             return mine;
                         };
+                        pace();
                         mine.push((id.clone(), *labels_only, api.get(id, *labels_only)));
                     }
                 })

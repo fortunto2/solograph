@@ -22,6 +22,11 @@
 - Decision: each access token is narrowed at refresh to gmail.readonly, else gmail.modify alone; any wider grant in the answer is refused. Departs from "readonly only" at the token level; the code still only GETs. A browser `mail login` restores a true readonly token any time.
 - Measured sd: 8,060 msgs in 447 s (18 msg/s, 8 workers), DB 83 MB, search 23 ms. rs and l2f started with --workers 24.
 
+## Quota (4 Dec 2026)
+- rs's GCP project (own client) caps ~1000 units/min/user (~3.3 gets/s); the import used all of it and gws-rs got 403 rateLimitExceeded. 24 workers made it worse (backoff).
+- Added `rate` (accounts.toml) / `--rate`: gets/s across all workers. rs = 2.5; gws-rs answers while it runs. sd/l2f project: 18 gets/s at 8 workers, no cap set.
+- ETA: rs ~24k / 2.5 ≈ 2.6 h; l2f ~400k / 18 ≈ 6 h; both run in parallel (WAL).
+
 ## Open
 - [x] Tokens: imported from gws for rs, sd, l2f.
 - [ ] First sync; measure real msg/s and DB size; decide `query = "newer_than:Ny"` for l2f if the DB is too big.

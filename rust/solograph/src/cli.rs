@@ -36,6 +36,7 @@ const VALUED: &[(&str, &[&str])] = &[
     ("days", &["--days"]),
     ("account", &["-a", "--account"]),
     ("workers", &["--workers"]),
+    ("rate", &["--rate"]),
 ];
 /// Switches. `--deep` and `--incremental` are accepted and ignored: post-commit
 /// hooks installed in client repos still pass them.

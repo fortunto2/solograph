@@ -29,6 +29,9 @@ pub struct Account {
     /// A Gmail search limiting what the full import lists (e.g. `newer_than:3y`);
     /// new mail arrives through history whatever it says.
     pub query: Option<String>,
+    /// Message gets per second at most (`rate = 2.5`): leaves room in a small
+    /// per-user quota for gws, which shares the OAuth client's project.
+    pub rate: Option<f64>,
 }
 
 pub fn db_path() -> PathBuf {
@@ -48,6 +51,7 @@ fn config_path() -> PathBuf {
 /// gws = "~/.config/gws-work"     # its client_secret.json is the OAuth client
 /// email = "me@example.com"       # optional: the login must be this address
 /// query = "newer_than:3y"        # optional: what the full import lists
+/// rate = 2.5                     # optional: message gets per second at most
 /// ```
 ///
 /// Without the file: every `~/.config/gws-<name>/` holding a client_secret.json.
@@ -72,6 +76,7 @@ pub fn accounts() -> Result<Vec<Account>> {
                 gws_dir: e.path(),
                 email: None,
                 query: None,
+                rate: None,
             });
         }
     }
@@ -101,6 +106,9 @@ pub fn parse_accounts(raw: &str) -> Result<Vec<Account>> {
                 .get("query")
                 .and_then(toml::Value::as_str)
                 .map(String::from),
+            rate: a
+                .get("rate")
+                .and_then(|r| r.as_float().or(r.as_integer().map(|i| i as f64))),
         });
     }
     Ok(out)

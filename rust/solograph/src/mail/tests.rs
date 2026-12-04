@@ -285,6 +285,24 @@ fn full_import_indexes_every_listed_message_and_sets_the_cursor() {
 }
 
 #[test]
+fn rate_paces_gets_across_workers() {
+    let (_d, mut s) = store();
+    let api = mailbox();
+    let t = std::time::Instant::now();
+    let o = Options {
+        rate: Some(40.0),
+        ..opt()
+    };
+    assert_eq!(sync(&mut s, "rs", &api, &o).unwrap().fetched, 4);
+    // Four gets, 25 ms apart, three workers or not: at least 75 ms.
+    assert!(
+        t.elapsed() >= std::time::Duration::from_millis(75),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
 fn search_stems_folds_and_filters() {
     let (_d, mut s) = store();
     sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
@@ -546,13 +564,14 @@ fn attachments_are_searchable_and_filterable() {
 #[test]
 fn accounts_file_parses() {
     let a = super::parse_accounts(
-        "[accounts.rs]\ngws = \"~/.config/gws-x\"\nemail = \"Me@Example.com\"\nquery = \"newer_than:3y\"\n[accounts.sd]\ngws = \"/tmp/y\"\n",
+        "[accounts.rs]\ngws = \"~/.config/gws-x\"\nemail = \"Me@Example.com\"\nquery = \"newer_than:3y\"\nrate = 2\n[accounts.sd]\ngws = \"/tmp/y\"\nrate = 2.5\n",
     )
     .unwrap();
     assert_eq!(a.len(), 2);
     assert_eq!(a[0].email.as_deref(), Some("me@example.com"));
     assert_eq!(a[0].query.as_deref(), Some("newer_than:3y"));
     assert_eq!(a[1].query, None);
+    assert_eq!((a[0].rate, a[1].rate), (Some(2.0), Some(2.5)));
     assert!(a[0].gws_dir.ends_with(".config/gws-x") && a[0].gws_dir.is_absolute());
     assert!(super::parse_accounts("[accounts.x]\nemail = \"a@b\"\n").is_err());
 }

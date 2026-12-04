@@ -15,7 +15,7 @@ pub const USAGE: &str = "solograph mail — a local, read-only index of Gmail bo
                                           account. --from-gws takes the token gws already has
                                           instead, access narrowed to gmail.readonly, or to
                                           gmail.modify alone if that is all it was granted
-  solograph mail sync [--account A] [-n N] [--workers N]   full import the first time
+  solograph mail sync [--account A] [-n N] [--workers N] [--rate R]   full import first
                                           (resumable; -n caps fetches per run), then
                                           incremental from Gmail's history
   solograph mail search QUERY [--account A] [-n N]   words plus Gmail operators: from:
@@ -33,6 +33,7 @@ Accounts: ~/.solo/mail/accounts.toml (SOLOGRAPH_MAIL_ACCOUNTS), one table per bo
   gws = \"~/.config/gws-work\"   # the gws config dir whose client_secret.json to use
   email = \"me@example.com\"     # optional: login must be this address
   query = \"newer_than:3y\"      # optional: limits what the full import lists
+  rate = 2.5                   # optional: gets/s at most, room for gws in a small quota
 Without it, every ~/.config/gws-<name>/ with a client_secret.json is account <name>.
 Index: ~/.solo/mail/mail.db (SOLOGRAPH_MAIL_DB).";
 
@@ -81,10 +82,11 @@ fn login(a: &Args) -> Result<()> {
 }
 
 fn sync_cmd(a: &Args) -> Result<()> {
-    let opt = Options {
+    let base = Options {
         workers: a.num("workers", 8)?,
         limit: a.val("limit").map(str::parse).transpose()?,
         progress: !a.on("json"),
+        rate: a.val("rate").map(str::parse).transpose()?,
     };
     let mut store = Store::open(&super::db_path())?;
     let (mut reports, mut failed) = (Vec::new(), Vec::new());
@@ -96,6 +98,10 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 failed.push(acct.name.clone());
                 continue;
             }
+        };
+        let opt = Options {
+            rate: base.rate.or(acct.rate),
+            ..base.clone()
         };
         let t = std::time::Instant::now();
         match sync::sync(&mut store, &acct.name, &api, &opt) {
