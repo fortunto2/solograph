@@ -23,7 +23,7 @@
 - Measured sd: 8,060 msgs in 447 s (18 msg/s, 8 workers), DB 83 MB, search 23 ms. rs and l2f started with --workers 24.
 
 ## Quota (4 Dec 2026)
-- rs's GCP project (own client) caps ~1000 units/min/user (~3.3 gets/s); the import used all of it and gws-rs got 403 rateLimitExceeded. 24 workers made it worse (backoff).
+- rs's GCP project `superagentduper` (created Aug 2026) has a 'Total Query Cost' limit of 6000/min/user (Service Usage API) besides Queries 15000; a format=full get costs ~30 of it, so ~3.3 gets/s. Monitoring: our credential is the only caller (2505 ok, 1795 x 403 in 2 h). The sd/l2f project (warm-height-437714-m6, 2024) ran 18/s. Before: the import used all of it and gws-rs got 403 rateLimitExceeded. 24 workers made it worse (backoff).
 - Added `rate` (accounts.toml) / `--rate`: gets/s across all workers. rs = 2.5; gws-rs answers while it runs. sd/l2f project: 18 gets/s at 8 workers, no cap set.
 - ETA: rs ~24k / 2.5 ≈ 2.6 h; l2f ~400k / 18 ≈ 6 h; both run in parallel (WAL).
 
