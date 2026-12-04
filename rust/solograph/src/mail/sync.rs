@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
+use rusqlite::TransactionBehavior;
 use serde_json::Value;
 
 use super::parse::{label_ids, message, num};
@@ -73,6 +74,10 @@ pub struct Report {
 
 const BATCH: usize = 200;
 
+// Write transactions are IMMEDIATE: take the write lock up front. A deferred transaction that reads
+// and then writes gets SQLITE_BUSY at once, busy_timeout or not, when another
+// process (a second `mail sync`) wrote in between.
+
 pub fn sync(store: &mut Store, account: &str, api: &dyn Gmail, opt: &Options) -> Result<Report> {
     let st = store.state(account)?;
     let mut mode = "full";
@@ -113,7 +118,9 @@ fn full(store: &mut Store, account: &str, api: &dyn Gmail, opt: &Options) -> Res
             .to_lowercase();
         put_labels(store, account, api)?;
         let listed = list_all(api, opt.progress)?;
-        let tx = store.db.transaction()?;
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let local = {
             let mut s = tx.prepare("SELECT id FROM messages WHERE account = ?")?;
             s.query_map([account], |row| row.get::<_, String>(0))?
@@ -248,7 +255,9 @@ fn incremental(
         mode: "incremental",
         ..Default::default()
     };
-    let tx = store.db.transaction()?;
+    let tx = store
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     for id in &ch.deleted {
         unqueue(&tx, account, id)?;
         r.deleted += store::delete(&tx, account, id)? as usize;
@@ -307,7 +316,9 @@ fn drain(
             return Ok(());
         }
         let got = fetch(api, &batch, opt.workers.max(1), opt.rate);
-        let tx = store.db.transaction()?;
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut first_err = None;
         let mut ok = 0;
         for (id, labels_only, res) in got {
