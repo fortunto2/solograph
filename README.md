@@ -116,24 +116,16 @@ claude mcp add --transport http brain https://mcp.example.org/mcp --header "Auth
 
 Why two and not a write tool per kind of thing: Rinat Abdullin's BitGN Brain went from a dozen tools to two (`start`, `run` for code executed next to the data). Here the agent's own shell is the `run`, so the entry and the write path are what is left. `brain:` sits at the top level because `kb:` refuses unknown keys, and a binary from before 0.18 must keep reading the same file.
 
-### Mail, a local Gmail index (0.22)
+### Mail, from solomail (0.22, its own repo since 0.23)
 
-`solograph mail` keeps a read-only copy of Gmail boxes in `~/.solo/mail/mail.db` (SQLite FTS5, the same stems and redaction as the other indexes), so an agent searches mail offline in milliseconds instead of paging the API. It never sends, labels, archives or deletes: the results carry Gmail message ids, and acting on them is the job of a tool that writes (gws `batchModify`).
+The Gmail index lives in its own repository, [solomail](https://github.com/fortunto2/solomail): a local, read-only copy of Gmail boxes in `~/.solo/mail/mail.db` (SQLite FTS5), searched offline in milliseconds, with its own CLI, MCP server and Claude Code skill. solograph depends on it, so the same index is reachable from here:
 
 ```bash
-solograph mail login --account work      # once per box: browser consent, gmail.readonly only
-solograph mail login --account all --from-gws   # or reuse the token gws already holds
-solograph mail sync                      # full import the first time, then incremental
-solograph mail search "invoice from:acme newer_than:30d"
-solograph mail thread <thread-or-message-id>
-solograph mail people acme               # who wrote, who got mail from you, two-way threads
+solograph mail search "invoice from:acme newer_than:30d"   # = solomail search ...
+solograph mail sync                                         # = solomail sync
 ```
 
-Accounts live in `~/.solo/mail/accounts.toml`, one `[accounts.<name>]` table each: `gws` is the gws config dir whose `client_secret.json` is the OAuth client (read in place, never copied), `email` the address the login must match, `query` an optional Gmail search limiting the full import. The refresh token goes into the macOS Keychain (service `solograph-mail`), the access token stays in memory.
-
-Sync: the full import reads the mailbox's `historyId` first, lists every id, and fetches from a queue table, so a run cut short (or capped with `-n`) resumes where it stopped. After that, `history.list` from the stored cursor applies adds, deletes and label changes; spam and trash stay out. Gmail keeps history about a week: a 404 means the cursor expired, and the account is resynced (listed again, the gone dropped, the new fetched, labels of the rest refreshed). The cursor handling follows a reading of [mxr](https://github.com/planetaryescape/mxr)'s Gmail provider (MIT/Apache-2.0); no code is copied.
-
-Search takes words plus Gmail's operators: `from:` `to:` `label:` (a user label by name) `in:` `is:` `has:attachment` `after:`/`before:` (YYYY-MM-DD) `newer_than:`/`older_than:` (7d, 2w, 3m, 1y) `account:`. The MCP tool `mail_search` (same query, or `thread_id` to read a thread) is listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says.
+The MCP tool `mail_search` is listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. Setup, accounts, tokens and how sync works: solomail's README.
 
 ### How the indexes behave
 

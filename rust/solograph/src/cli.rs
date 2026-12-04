@@ -34,9 +34,6 @@ const VALUED: &[(&str, &[&str])] = &[
     ("scope", &["--scope"]),
     ("only", &["--only"]),
     ("days", &["--days"]),
-    ("account", &["-a", "--account"]),
-    ("workers", &["--workers"]),
-    ("rate", &["--rate"]),
 ];
 /// Switches. `--deep` and `--incremental` are accepted and ignored: post-commit
 /// hooks installed in client repos still pass them.
@@ -49,7 +46,6 @@ const SWITCHES: &[(&str, &[&str])] = &[
     ("hook", &["--hook"]),
     ("check", &["--check"]),
     ("pages", &["--pages"]),
-    ("from-gws", &["--from-gws"]),
 ];
 
 pub struct Args {

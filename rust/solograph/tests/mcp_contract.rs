@@ -230,7 +230,7 @@ fn mail_search_appears_with_the_index() {
     let t = tempfile::tempdir().unwrap();
     let mut env = fixture(t.path());
     let db = t.path().join("mail/mail.db");
-    env.push(("SOLOGRAPH_MAIL_DB", db.display().to_string()));
+    env.push(("SOLOMAIL_DB", db.display().to_string()));
     let tools = |c: &mut Client| -> Vec<String> {
         c.rpc("tools/list", json!({}))["result"]["tools"]
             .as_array()
@@ -246,7 +246,7 @@ fn mail_search_appears_with_the_index() {
     // `mail status` opens (creates) the index; the accounts file may be empty.
     let accounts = t.path().join("accounts.toml");
     std::fs::write(&accounts, "[accounts]\n").unwrap();
-    env.push(("SOLOGRAPH_MAIL_ACCOUNTS", accounts.display().to_string()));
+    env.push(("SOLOMAIL_ACCOUNTS", accounts.display().to_string()));
     let st = Command::new(env!("CARGO_BIN_EXE_solograph"))
         .args(["mail", "status", "--json"])
         .envs(env.iter().map(|(k, v)| (*k, v)))

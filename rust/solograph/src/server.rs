@@ -322,7 +322,7 @@ impl Solograph {
             tool_router: Self::router(
                 crate::brain::detect().is_some(),
                 write,
-                local && crate::mail::db_path().exists(),
+                local && solomail::db_path().exists(),
             ),
         }
     }
@@ -609,15 +609,12 @@ impl Solograph {
 
 impl Solograph {
     fn mail(a: &MailSearchArgs) -> Result<Value> {
-        let path = crate::mail::db_path();
-        if let Some(id) = &a.thread_id {
-            let store = crate::mail::store::Store::open(&path)?;
-            return store.thread(id, a.account.as_deref());
-        }
-        if a.query.trim().is_empty() {
-            anyhow::bail!("mail_search needs a query or a thread_id");
-        }
-        crate::mail::search_at(&path, &a.query, a.account.as_deref(), a.n_results).map(Value::Array)
+        solomail::mcp::search(
+            &a.query,
+            a.account.as_deref(),
+            a.thread_id.as_deref(),
+            a.n_results,
+        )
     }
 
     fn with_portfolio<T>(&self, f: impl FnOnce(&mut Portfolio) -> Result<T>) -> Result<T> {

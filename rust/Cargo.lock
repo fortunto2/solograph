@@ -1274,11 +1274,10 @@ dependencies = [
 
 [[package]]
 name = "solograph"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
  "chrono",
  "libc",
  "memchr",
@@ -1290,6 +1289,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "solomail",
  "streaming-iterator",
  "tempfile",
  "tiny_http",
@@ -1311,6 +1311,26 @@ dependencies = [
  "tree-sitter-sequel",
  "tree-sitter-swift",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "solomail"
+version = "0.1.0"
+source = "git+https://github.com/fortunto2/solomail?tag=v0.1.0#70577155a3cc78b900e650f356aa6a51ed06a54d"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "regex",
+ "rmcp",
+ "rusqlite",
+ "rust-stemmers",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "tokio",
+ "toml",
  "ureq",
 ]
 
