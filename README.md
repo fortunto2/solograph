@@ -122,6 +122,7 @@ Why two and not a write tool per kind of thing: Rinat Abdullin's BitGN Brain wen
 
 ```bash
 solograph mail login --account work      # once per box: browser consent, gmail.readonly only
+solograph mail login --account all --from-gws   # or reuse the token gws already holds
 solograph mail sync                      # full import the first time, then incremental
 solograph mail search "invoice from:acme newer_than:30d"
 solograph mail thread <thread-or-message-id>

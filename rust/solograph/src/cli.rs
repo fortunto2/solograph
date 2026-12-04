@@ -48,6 +48,7 @@ const SWITCHES: &[(&str, &[&str])] = &[
     ("hook", &["--hook"]),
     ("check", &["--check"]),
     ("pages", &["--pages"]),
+    ("from-gws", &["--from-gws"]),
 ];
 
 pub struct Args {

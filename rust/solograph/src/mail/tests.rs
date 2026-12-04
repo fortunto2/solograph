@@ -303,6 +303,18 @@ fn search_stems_folds_and_filters() {
         "operators alone: newest first"
     );
     assert_eq!(find(&s, "label:clients"), ["m1"], "user label by name");
+    let hit = &Query::parse("label:clients", None, 0)
+        .unwrap()
+        .run(&s.db, 1)
+        .unwrap()[0];
+    assert!(
+        hit["labels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Clients")),
+        "user labels print by name: {}",
+        hit["labels"]
+    );
     assert_eq!(find(&s, "is:unread"), ["m1"]);
     assert_eq!(find(&s, "in:sent"), ["m2"]);
     assert_eq!(find(&s, "after:2026-01-03"), ["m4", "m3"]);

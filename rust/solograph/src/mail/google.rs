@@ -16,6 +16,10 @@ use super::Account;
 use super::sync::Gmail;
 
 pub const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+/// The fallback for a token imported from gws, whose grant has gmail.modify
+/// but not gmail.readonly: Google narrows only to scopes granted verbatim.
+/// Still no Drive, Calendar or anything else, and this module only ever GETs.
+const MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const KEYCHAIN_SERVICE: &str = "solograph-mail";
 
@@ -258,6 +262,56 @@ pub fn login(acct: &Account) -> Result<String> {
     Ok(email)
 }
 
+/// Take the refresh token gws already holds for this account (`gws auth
+/// export --unmasked`, piped straight in, never printed) instead of a browser
+/// consent. Its grant is wider (Drive, Calendar, gmail.modify), so every access
+/// token made from it is narrowed at refresh time to gmail.readonly, or to
+/// gmail.modify alone when the grant lacks readonly (see `Google::token`).
+pub fn login_from_gws(acct: &Account) -> Result<String> {
+    let client = Client::load(acct)?;
+    let out = Command::new("gws")
+        .args(["auth", "export", "--unmasked"])
+        .env("GOOGLE_WORKSPACE_CLI_CONFIG_DIR", &acct.gws_dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("running gws auth export")?;
+    if !out.status.success() {
+        bail!(
+            "gws auth export failed for {}: is gws logged in there?",
+            acct.gws_dir.display()
+        );
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let json = raw.find('{').map_or("", |i| &raw[i..]);
+    let v: Value = serde_json::from_str(json).context("gws auth export did not print JSON")?;
+    if v["client_id"].as_str() != Some(client.id.as_str()) {
+        bail!(
+            "gws holds a token for another OAuth client than {}/client_secret.json; nothing stored",
+            acct.gws_dir.display()
+        );
+    }
+    let refresh = v["refresh_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .context("gws holds no refresh token")?;
+    let api = Google::new(&client, refresh.to_string());
+    let email = api.profile()?["emailAddress"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    if let Some(want) = &acct.email
+        && !want.eq_ignore_ascii_case(&email)
+    {
+        bail!(
+            "gws for {} is signed in as {email}, not {want}; nothing stored",
+            acct.name
+        );
+    }
+    keychain_set(&acct.name, refresh)?;
+    Ok(email)
+}
+
 // ---- The API -------------------------------------------------------------------
 
 pub struct Google {
@@ -268,6 +322,9 @@ pub struct Google {
     refresh: String,
     query: Option<String>,
     access: Mutex<Option<(String, Instant)>>,
+    /// The scope access tokens are narrowed to: SCOPE, or MODIFY once Google
+    /// answered invalid_scope for SCOPE.
+    scope: Mutex<&'static str>,
 }
 
 impl Google {
@@ -280,6 +337,7 @@ impl Google {
             refresh,
             query: None,
             access: Mutex::new(None),
+            scope: Mutex::new(SCOPE),
         }
     }
 
@@ -305,20 +363,39 @@ impl Google {
         {
             return Ok(t.clone());
         }
-        let mut resp = self.agent.post(&self.token_uri).send_form([
-            ("client_id", self.id.as_str()),
-            ("client_secret", self.secret.as_str()),
-            ("refresh_token", self.refresh.as_str()),
-            ("grant_type", "refresh_token"),
-        ])?;
-        let status = resp.status().as_u16();
-        let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
-        let Some(t) = v["access_token"].as_str() else {
+        let mut scope = self.scope.lock().unwrap_or_else(|e| e.into_inner());
+        let v = loop {
+            let mut resp = self.agent.post(&self.token_uri).send_form([
+                ("client_id", self.id.as_str()),
+                ("client_secret", self.secret.as_str()),
+                ("refresh_token", self.refresh.as_str()),
+                ("grant_type", "refresh_token"),
+                // Narrow every access token to one Gmail scope, whatever the
+                // refresh token was granted (one imported from gws carries more).
+                ("scope", *scope),
+            ])?;
+            let status = resp.status().as_u16();
+            let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+            if v["access_token"].is_string() {
+                break v;
+            }
+            if v["error"] == "invalid_scope" && *scope == SCOPE {
+                *scope = MODIFY;
+                continue;
+            }
             bail!(
                 "token refresh failed ({status}: {}); run `solograph mail login` again",
                 v["error"]
             );
         };
+        let t = v["access_token"].as_str().unwrap_or_default();
+        let granted = v["scope"].as_str().unwrap_or(*scope);
+        if granted.split_whitespace().any(|s| s != *scope) {
+            bail!(
+                "Google issued an access token beyond {} ({granted}); refusing it",
+                *scope
+            );
+        }
         let ttl = v["expires_in"].as_u64().unwrap_or(3600).saturating_sub(120);
         *slot = Some((t.to_string(), Instant::now() + Duration::from_secs(ttl)));
         Ok(t.to_string())

@@ -10,8 +10,11 @@ use crate::cli::Args;
 
 pub const USAGE: &str = "solograph mail — a local, read-only index of Gmail boxes
 
-  solograph mail login --account A        browser consent for A (gmail.readonly), token
-                                          into the Keychain; once per account
+  solograph mail login --account A|all [--from-gws]   browser consent for A
+                                          (gmail.readonly), token into the Keychain; once per
+                                          account. --from-gws takes the token gws already has
+                                          instead, access narrowed to gmail.readonly, or to
+                                          gmail.modify alone if that is all it was granted
   solograph mail sync [--account A] [-n N] [--workers N]   full import the first time
                                           (resumable; -n caps fetches per run), then
                                           incremental from Gmail's history
@@ -66,12 +69,14 @@ fn login(a: &Args) -> Result<()> {
     let Some(name) = a.val("account") else {
         bail!("login needs --account NAME (one browser consent per account)");
     };
-    let acct = super::pick(Some(name))?.remove(0);
-    let email = google::login(&acct)?;
-    println!(
-        "{}: signed in as {email}, token in the Keychain (gmail.readonly)",
-        acct.name
-    );
+    for acct in super::pick((name != "all").then_some(name))? {
+        let email = if a.on("from-gws") {
+            google::login_from_gws(&acct)?
+        } else {
+            google::login(&acct)?
+        };
+        println!("{}: {email}, token in the Keychain", acct.name);
+    }
     Ok(())
 }
 
@@ -208,9 +213,9 @@ fn people(a: &Args) -> Result<()> {
         };
         println!(
             "{:>5} {:>5} {:>5}  {:16}  {who}",
-            r["two_way_threads"],
-            r["wrote"],
-            r["got"],
+            r["two_way_threads"].as_i64().unwrap_or(0),
+            r["wrote"].as_i64().unwrap_or(0),
+            r["got"].as_i64().unwrap_or(0),
             s(r, "last")
         );
     }

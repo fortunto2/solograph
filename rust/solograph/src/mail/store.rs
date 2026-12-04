@@ -361,7 +361,7 @@ impl Store {
             "SELECT {COLS}, fts.body FROM messages m JOIN fts ON fts.rowid = m.rowid \
              WHERE m.account = ? AND m.thread_id = ? ORDER BY m.date_ms"
         ))?;
-        let messages: Vec<Value> = st
+        let mut messages: Vec<Value> = st
             .query_map(params![account, thread], |r| {
                 let mut o = row_json(r)?;
                 o.remove("snippet");
@@ -369,6 +369,7 @@ impl Store {
                 Ok(Value::Object(o))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        name_labels(&self.db, &mut messages)?;
         Ok(json!({"account": account, "thread_id": thread, "messages": messages}))
     }
 
@@ -456,9 +457,10 @@ pub(super) fn search_rows(
             "SELECT {COLS} FROM messages m WHERE 1 {filters} ORDER BY m.date_ms DESC LIMIT {n}"
         );
         let mut st = db.prepare(&sql)?;
-        let out = st
+        let mut out: Vec<Value> = st
             .query_map(params_from_iter(args), |r| row_json(r).map(Value::Object))?
             .collect::<rusqlite::Result<_>>()?;
+        name_labels(db, &mut out)?;
         return Ok(out);
     };
     let sql = format!(
@@ -493,5 +495,28 @@ pub(super) fn search_rows(
             out.push(Value::Object(o));
         }
     }
+    name_labels(db, &mut out)?;
     Ok(out)
+}
+
+/// User labels by name (`Label_14` → `Clients/Acme`); system ids stay as they are.
+fn name_labels(db: &Connection, rows: &mut [Value]) -> Result<()> {
+    let mut st = db.prepare("SELECT account, id, name FROM labels")?;
+    let names: std::collections::HashMap<(String, String), String> = st
+        .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for row in rows {
+        let account = row["account"].as_str().unwrap_or("").to_string();
+        if let Some(labels) = row.get_mut("labels").and_then(Value::as_array_mut) {
+            for l in labels.iter_mut() {
+                if let Some(name) = l
+                    .as_str()
+                    .and_then(|id| names.get(&(account.clone(), id.to_string())))
+                {
+                    *l = json!(name);
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -16,7 +16,13 @@
 - rs rust.starman: 24,957 · sd info@superduperai: 8,060 · l2f info@life2film: 400,418
 - Gmail quota ~250 units/s/user, get=5 → ≤50 msg/s: rs ~10 min, sd ~3 min, l2f ~2.5 h (resumable).
 
+## Token from gws (4 Dec 2026, Rustam: "токен вытащить уже из того что есть")
+- `mail login --account all --from-gws`: `gws auth export --unmasked` piped straight in (never printed), client_id must match client_secret.json, email must match accounts.toml, refresh token → Keychain.
+- gws grants are wide (drive, calendar, gmail.modify) and hold no gmail.readonly; Google narrows on refresh only to scopes granted verbatim, so readonly → invalid_scope.
+- Decision: each access token is narrowed at refresh to gmail.readonly, else gmail.modify alone; any wider grant in the answer is refused. Departs from "readonly only" at the token level; the code still only GETs. A browser `mail login` restores a true readonly token any time.
+- Measured sd: 8,060 msgs in 447 s (18 msg/s, 8 workers), DB 83 MB, search 23 ms. rs and l2f started with --workers 24.
+
 ## Open
-- [ ] Rustam: `solograph mail login --account rs|sd|l2f` (browser).
+- [x] Tokens: imported from gws for rs, sd, l2f.
 - [ ] First sync; measure real msg/s and DB size; decide `query = "newer_than:Ny"` for l2f if the DB is too big.
 - [ ] Cron/launchd `solograph mail sync` next to the nightly refresh.
