@@ -184,9 +184,13 @@ pub struct PeopleSearchArgs {
     /// Number of results (default 10)
     #[serde(default = "ten", deserialize_with = "lenient::usize")]
     n_results: usize,
-    /// Only people from this source, e.g. linkedin, telegram, gmail-gws-sd
+    /// Only people from this source, e.g. linkedin, telegram, gmail-gws-sd, whatsapp, events
     #[serde(default, deserialize_with = "lenient::filter")]
     source: Option<String>,
+    /// Only this warm: hot (two-way in the last 90 days), warm (hot or warm: two-way ever, met,
+    /// introduced, a client, his circle), cold (only on a list: guest list, LinkedIn, one-way mail)
+    #[serde(default, deserialize_with = "lenient::filter")]
+    warmth: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -234,8 +238,9 @@ mail_people: correspondents; mail_graph: a person's contacts, first contact, or 
 mail_inbox: what matters now and a plan for the rest. Read-only: act on the returned message ids with gws.";
 
 /// Added when the people graph exists.
-const PEOPLE_INSTRUCTIONS: &str = "- people_search: the user's people graph (LinkedIn connections, Telegram, \
-mail contacts): find a person by name or by words in their headline, role, company or location.";
+const PEOPLE_INSTRUCTIONS: &str = "- people_search: the user's people graph (LinkedIn, Telegram, WhatsApp, mail, \
+event guests): a person by name, company, place or the event they met at; warm before cold; how to write \
+to them (comms) and their time zone.";
 
 /// The mail tools (solomail's four), served together: only where the index exists, only on stdio.
 const MAIL_TOOLS: [&str; 4] = ["mail_search", "mail_people", "mail_graph", "mail_inbox"];
@@ -600,7 +605,7 @@ impl Solograph {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Find a person in the user's people graph (6-crm: LinkedIn connections, Telegram, mail contacts), read-only.\n\nEvery query word must appear (case-insensitive, stemmed) in the name, other names or\nthe one-line `about` (LinkedIn headline, role, location, \"LinkedIn since\", \"met: where\").\n`source` keeps only people from that source (linkedin, telegram, gmail-gws-sd...). Most\nidentities and mail first, then the most recent. Each hit: name, slug, about, sources,\nmail count, last contact date, tier, owe, and identities by kind (linkedin URL, emails,\ntelegram handle, phone)."
+        description = "Find a person in the user's people graph (6-crm: LinkedIn, Telegram, WhatsApp, mail, event guest lists), read-only.\n\nEvery query word must appear (case-insensitive, stemmed) in the name, other names, the\none-line `about` (headline, role, location), the place, their companies, or where the user\nknows them from (event names, \"met\", \"intro\", client). Hot first (two-way in 90 days), then\nwarm, then cold; `warmth` filters (warm = hot or warm), `source` keeps one source. Each hit:\nname, slug, about, warmth and why, usual channel, place and time zone, `comms` (how to\nwrite to them: language, ты/вы, tone, length, measured from their chats), `from` (where\nknown from), orgs, identities by kind (linkedin, email, telegram, phone). Before drafting a\nmessage to someone, read their `comms` and `tz`."
     )]
     async fn people_search(
         &self,
@@ -609,9 +614,12 @@ impl Solograph {
         let out = tokio::task::spawn_blocking(move || {
             crate::people::search(
                 &crate::people::db_path(),
-                &a.query,
-                a.n_results,
-                a.source.as_deref(),
+                &crate::people::Query {
+                    text: &a.query,
+                    n: a.n_results,
+                    source: a.source.as_deref(),
+                    warmth: a.warmth.as_deref(),
+                },
             )
             .map(Value::Array)
         })
