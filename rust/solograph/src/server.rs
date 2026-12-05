@@ -177,6 +177,19 @@ pub struct MailSearchArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct PeopleSearchArgs {
+    /// Words that must all appear in the name, other names or one-line description
+    /// (headline, role, location, where met), e.g. "security CISO", "Wallarm", "Идрисов"
+    query: String,
+    /// Number of results (default 10)
+    #[serde(default = "ten", deserialize_with = "lenient::usize")]
+    n_results: usize,
+    /// Only people from this source, e.g. linkedin, telegram, gmail-gws-sd
+    #[serde(default, deserialize_with = "lenient::filter")]
+    source: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct CaptureArgs {
     /// What it is about, in the words someone would search for it by
     title: String,
@@ -219,6 +232,10 @@ a decision, finding or handoff for later sessions and other agents.";
 const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (Gmail operators work); \
 mail_people: correspondents; mail_graph: a person's contacts, first contact, or the chain between two; \
 mail_inbox: what matters now and a plan for the rest. Read-only: act on the returned message ids with gws.";
+
+/// Added when the people graph exists.
+const PEOPLE_INSTRUCTIONS: &str = "- people_search: the user's people graph (LinkedIn connections, Telegram, \
+mail contacts): find a person by name or by words in their headline, role, company or location.";
 
 /// The mail tools (solomail's four), served together: only where the index exists, only on stdio.
 const MAIL_TOOLS: [&str; 4] = ["mail_search", "mail_people", "mail_graph", "mail_inbox"];
@@ -327,6 +344,7 @@ impl Solograph {
                 crate::brain::detect().is_some(),
                 write,
                 local && solomail::db_path().exists(),
+                local && crate::people::db_path().exists(),
             ),
         }
     }
@@ -334,7 +352,7 @@ impl Solograph {
     /// The tools this KB offers: the brain's two only when it has a `brain:` section,
     /// so a KB without one (another profile, a client's) never lists them; `capture`
     /// only when writes are allowed.
-    fn router(brain: bool, write: bool, mail: bool) -> ToolRouter<Self> {
+    fn router(brain: bool, write: bool, mail: bool, people: bool) -> ToolRouter<Self> {
         let mut r = Self::tool_router();
         if !brain {
             r.remove_route("brain_start");
@@ -347,6 +365,10 @@ impl Solograph {
             for t in MAIL_TOOLS {
                 r.remove_route(t);
             }
+        }
+        // The people graph is personal like the mailbox: same rule.
+        if !people {
+            r.remove_route("people_search");
         }
         r
     }
@@ -578,6 +600,28 @@ impl Solograph {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
+        description = "Find a person in the user's people graph (6-crm: LinkedIn connections, Telegram, mail contacts), read-only.\n\nEvery query word must appear (case-insensitive, stemmed) in the name, other names or\nthe one-line `about` (LinkedIn headline, role, location, \"LinkedIn since\", \"met: where\").\n`source` keeps only people from that source (linkedin, telegram, gmail-gws-sd...). Most\nidentities and mail first, then the most recent. Each hit: name, slug, about, sources,\nmail count, last contact date, tier, owe, and identities by kind (linkedin URL, emails,\ntelegram handle, phone)."
+    )]
+    async fn people_search(
+        &self,
+        Parameters(a): Parameters<PeopleSearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            crate::people::search(
+                &crate::people::db_path(),
+                &a.query,
+                a.n_results,
+                a.source.as_deref(),
+            )
+            .map(Value::Array)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("people_search panicked: {e}")));
+        Ok(answer("people_search", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "People in the user's mail: how many messages each wrote to the user, how many the user sent them, threads where both wrote, the last date. Filter by part of a name or address. Local index, read-only."
     )]
     async fn mail_people(
@@ -745,6 +789,9 @@ impl ServerHandler for Solograph {
                 if self.tool_router.has_route("mail_search") {
                     text = format!("{text}\n{MAIL_INSTRUCTIONS}");
                 }
+                if self.tool_router.has_route("people_search") {
+                    text = format!("{text}\n{PEOPLE_INSTRUCTIONS}");
+                }
                 if crate::brain::detect().is_some() {
                     text = format!("{text}\n{BRAIN_INSTRUCTIONS}");
                 }
@@ -760,7 +807,7 @@ mod tests {
     use super::{KbSearchArgs, ProjectInfoArgs, Solograph, SymbolSearchArgs};
 
     fn tools(brain: bool, write: bool) -> Vec<String> {
-        let mut t: Vec<String> = Solograph::router(brain, write, false)
+        let mut t: Vec<String> = Solograph::router(brain, write, false, false)
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())
@@ -806,8 +853,8 @@ mod tests {
     #[test]
     fn every_served_tool_is_annotated() {
         // Everything on: the same list tools/list returns on stdio with a brain and mail.
-        let served = Solograph::router(true, true, true).list_all();
-        assert_eq!(served.len(), 11, "a new tool: annotate it, then bump this");
+        let served = Solograph::router(true, true, true, true).list_all();
+        assert_eq!(served.len(), 12, "a new tool: annotate it, then bump this");
         let gaps = annotation_gaps(&served);
         assert!(gaps.is_empty(), "{gaps:#?}");
     }
@@ -845,23 +892,23 @@ mod tests {
         let has = |r: rmcp::handler::server::router::tool::ToolRouter<Solograph>| {
             r.has_route("mail_search")
         };
-        assert!(has(Solograph::router(false, true, true)));
-        assert!(!has(Solograph::router(false, true, false)));
+        assert!(has(Solograph::router(false, true, true, true)));
+        assert!(!has(Solograph::router(false, true, false, false)));
         let names = |r: rmcp::handler::server::router::tool::ToolRouter<Solograph>| {
             r.list_all()
                 .into_iter()
                 .map(|t| t.name.to_string())
                 .collect::<Vec<_>>()
         };
-        let with = names(Solograph::router(false, true, true));
-        let without = names(Solograph::router(false, true, false));
+        let with = names(Solograph::router(false, true, true, true));
+        let without = names(Solograph::router(false, true, false, false));
         for t in super::MAIL_TOOLS {
             assert!(with.iter().any(|n| n == t), "{t} served with the index");
             assert!(!without.iter().any(|n| n == t), "{t} hidden without it");
         }
         for write in [true, false] {
             let remote = Solograph::remote(write).tool_router;
-            for t in super::MAIL_TOOLS {
+            for t in super::MAIL_TOOLS.iter().chain(&["people_search"]) {
                 assert!(
                     !remote.has_route(t),
                     "mcp-http never serves {t}, whatever SOLOGRAPH_MCP_WRITE says"

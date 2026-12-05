@@ -289,3 +289,54 @@ fn mail_search_appears_with_the_index() {
     );
     assert_eq!(r["result"]["isError"], true, "{r}");
 }
+
+/// people_search is listed only once the people graph exists, and finds a planted
+/// person by a word in `about`, with identities grouped by kind.
+#[test]
+fn people_search_appears_with_the_graph() {
+    let t = tempfile::tempdir().unwrap();
+    let mut env = fixture(t.path());
+    let db = t.path().join("people.db");
+    env.push(("SOLOGRAPH_PEOPLE_DB", db.display().to_string()));
+    let has = |c: &mut Client| {
+        c.rpc("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "people_search")
+    };
+    let mut c = Client::start(&env);
+    assert!(!has(&mut c), "no graph, no tool");
+    drop(c);
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE person(pid INTEGER PRIMARY KEY, slug TEXT, name TEXT, names TEXT, sources TEXT,
+            mail INTEGER, last INTEGER, tier TEXT, birthday TEXT, owe TEXT, about TEXT);
+         CREATE TABLE identity(pid INTEGER, kind TEXT, value TEXT);
+         INSERT INTO person VALUES (1, 'ann-lee', 'Ann Lee', '[]', '[\"linkedin\"]', 2, 1700000000,
+            NULL, NULL, NULL, 'CISO @ Acme · Berlin');
+         INSERT INTO identity VALUES (1, 'linkedin', 'https://www.linkedin.com/in/annlee');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut c = Client::start(&env);
+    assert!(has(&mut c));
+    let hits = list(&c.call("people_search", json!({"query": "ciso", "n_results": "5"})));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["slug"], "ann-lee");
+    assert_eq!(hits[0]["last"], "2023-11-14");
+    assert_eq!(
+        hits[0]["identities"]["linkedin"][0],
+        "https://www.linkedin.com/in/annlee"
+    );
+    assert!(list(&c.call("people_search", json!({"query": "paris"}))).is_empty());
+    assert!(
+        list(&c.call(
+            "people_search",
+            json!({"query": "ciso", "source": "telegram"})
+        ))
+        .is_empty()
+    );
+}

@@ -15,6 +15,7 @@ mod http;
 mod kb;
 mod mcp_http;
 mod paths;
+mod people;
 mod portfolio;
 mod registry;
 mod scanner;
