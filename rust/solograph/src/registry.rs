@@ -68,7 +68,8 @@ pub fn load_scope(path: &Path) -> Result<Vec<String>> {
 
 /// `name|path` per project, in registry order, for the nightly script. With a
 /// scope, only those names, and a name the registry lacks is an error: it used
-/// to be skipped in silence.
+/// to be skipped in silence. Without one, `foreign` projects (someone else's
+/// clones) are left out; a scope that names one still gets it.
 pub fn listing(reg: &Registry, scope: Option<&[String]>) -> Result<Vec<String>> {
     if let Some(names) = scope {
         let missing: Vec<&str> = names
@@ -83,7 +84,10 @@ pub fn listing(reg: &Registry, scope: Option<&[String]>) -> Result<Vec<String>> 
     Ok(reg
         .projects
         .iter()
-        .filter(|p| scope.is_none_or(|names| names.contains(&p.name)))
+        .filter(|p| match scope {
+            Some(names) => names.contains(&p.name),
+            None => p.status != FOREIGN,
+        })
         .map(|p| format!("{}|{}", p.name, p.path))
         .collect())
 }
@@ -277,6 +281,91 @@ fn description(root: &Path) -> String {
 }
 
 /// A real git checkout: not hidden, `.git` a directory (a worktree's is a file).
+/// Status of a checkout of someone else's code: kept in the registry, never indexed
+/// unless named. Set when the checkout is first found; edit it by hand to override.
+pub const FOREIGN: &str = "foreign";
+
+/// Who "me" is, for telling own repositories from clones: author emails and the
+/// GitHub owners (users, orgs) of own remotes. ~/.solo/identity.yaml or
+/// $SOLOGRAPH_IDENTITY; without the file every new checkout counts as own.
+#[derive(Debug, Deserialize, Default)]
+pub struct Identity {
+    #[serde(default)]
+    pub emails: Vec<String>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+pub fn load_identity() -> Option<Identity> {
+    let path = env_path("SOLOGRAPH_IDENTITY")
+        .unwrap_or_else(|| home().join(".solo").join("identity.yaml"));
+    let text = std::fs::read_to_string(&path).ok()?;
+    match serde_yaml::from_str(&text) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            eprintln!("{}: {e}; every new checkout counts as own", path.display());
+            None
+        }
+    }
+}
+
+/// What the ownership rule reads from a checkout.
+#[derive(Debug, Default)]
+pub struct RepoFacts {
+    /// Commits authored by one of the identity's emails.
+    pub mine: usize,
+    pub total: usize,
+    /// A remote named `upstream`: the usual mark of a fork.
+    pub has_upstream: bool,
+    /// The owner part of origin's URL (`github.com/<owner>/...`).
+    pub origin_owner: Option<String>,
+}
+
+/// Someone else's code: a fifth or more of the commits are mine -> own, whatever the
+/// remotes say; otherwise a fork, or an origin owned by someone not in the identity,
+/// is foreign. No origin = local work, own.
+pub fn is_foreign(f: &RepoFacts, id: &Identity) -> bool {
+    if f.total > 0 && f.mine * 5 >= f.total {
+        return false;
+    }
+    if f.has_upstream {
+        return true;
+    }
+    f.origin_owner
+        .as_ref()
+        .is_some_and(|o| !id.owners.iter().any(|x| x.eq_ignore_ascii_case(o)))
+}
+
+fn owner_of(url: &str) -> Option<String> {
+    let rest = url
+        .split_once("://")
+        .map(|(_, r)| r.split_once('/').map_or("", |(_, p)| p))
+        .or_else(|| url.split_once(':').map(|(_, p)| p))?;
+    let owner = rest.split('/').next()?.trim();
+    (!owner.is_empty()).then(|| owner.to_string())
+}
+
+pub fn repo_facts(dir: &Path, id: &Identity) -> RepoFacts {
+    let t = std::time::Duration::from_secs(20);
+    let git = |args: &[&str]| {
+        crate::git::run(dir, args, t)
+            .map(|o| String::from_utf8_lossy(&o).into_owned())
+            .unwrap_or_default()
+    };
+    let emails: Vec<String> = id.emails.iter().map(|e| e.to_lowercase()).collect();
+    let log = git(&["log", "--format=%ae"]);
+    let authors: Vec<&str> = log.lines().filter(|l| !l.is_empty()).collect();
+    RepoFacts {
+        mine: authors
+            .iter()
+            .filter(|a| emails.contains(&a.to_lowercase()))
+            .count(),
+        total: authors.len(),
+        has_upstream: git(&["remote"]).lines().any(|r| r.trim() == "upstream"),
+        origin_owner: owner_of(git(&["remote", "get-url", "origin"]).trim()),
+    }
+}
+
 pub fn is_project_dir(p: &Path) -> bool {
     p.is_dir() && !file_name(p).starts_with('.') && p.join(".git").is_dir()
 }
@@ -300,6 +389,8 @@ pub struct RefreshReport {
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub collisions: Vec<String>,
+    /// Added with status `foreign`: listed, not indexed.
+    pub foreign: Vec<String>,
     pub backup: Option<PathBuf>,
     pub total: usize,
 }
@@ -347,6 +438,7 @@ pub fn refresh(path: &Path, scan_paths: Option<Vec<PathBuf>>) -> Result<RefreshR
     }
     let mut known_paths: HashSet<String> = kept.iter().map(|p| p.path.clone()).collect();
     let mut known_names: HashSet<String> = kept.iter().map(|p| p.name.clone()).collect();
+    let identity = load_identity();
     for dir in &scan_paths {
         let Ok(entries) = std::fs::read_dir(dir) else {
             eprintln!("Scan path not found: {}", dir.display());
@@ -364,7 +456,13 @@ pub fn refresh(path: &Path, scan_paths: Option<Vec<PathBuf>>) -> Result<RefreshR
                 report.collisions.push(key);
                 continue;
             }
-            kept.push(project_info(&d, "active"));
+            let foreign = identity
+                .as_ref()
+                .is_some_and(|id| is_foreign(&repo_facts(&d, id), id));
+            kept.push(project_info(&d, if foreign { FOREIGN } else { "active" }));
+            if foreign {
+                report.foreign.push(name.clone());
+            }
             known_paths.insert(key);
             known_names.insert(name.clone());
             report.added.push(name);

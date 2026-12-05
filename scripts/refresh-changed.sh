@@ -38,7 +38,9 @@ LOG="$SOLOGRAPH/.refresh.log"
 # on 21 Aug without PyYAML and 70 nights scanned zero projects; on 28 Oct the
 # project venv was being rebuilt at 04:10 and the run failed. `registry --list`
 # parses with the same code the scan does.
-# Projects to leave out, space-separated. rust-code used to be skipped by
+# Projects to leave out, space-separated, on top of the registry's status: foreign
+# (clones of other people's code, see ~/.solo/identity.yaml), which `registry --list`
+# already drops. rust-code used to be skipped by
 # default — a deep graph scan of it took 27 minutes on 22 Aug — but a scan of
 # definitions only covers all 77 projects, rust-code included, in 38 seconds.
 SKIP="${SOLOGRAPH_SKIP-}"

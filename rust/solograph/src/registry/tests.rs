@@ -3,7 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{detect_stacks, listing, load, load_scope, refresh, resolve_scan_paths};
+use super::{
+    FOREIGN, Identity, RepoFacts, detect_stacks, is_foreign, listing, load, load_scope, owner_of,
+    refresh, resolve_scan_paths,
+};
 
 fn repo(path: &Path, files: &[(&str, &str)]) -> PathBuf {
     std::fs::create_dir_all(path.join(".git")).unwrap();
@@ -248,5 +251,78 @@ fn control_characters_in_a_description_still_load() {
     assert_eq!(
         back.projects[0].description.as_deref(),
         Some("a\u{7f}b\u{9d}c\u{fffe}d\u{1}e")
+    );
+}
+
+fn me() -> Identity {
+    Identity {
+        emails: vec!["me@example.com".into()],
+        owners: vec!["me".into(), "my-org".into()],
+    }
+}
+
+fn facts(mine: usize, total: usize, upstream: bool, owner: Option<&str>) -> RepoFacts {
+    RepoFacts {
+        mine,
+        total,
+        has_upstream: upstream,
+        origin_owner: owner.map(String::from),
+    }
+}
+
+#[test]
+fn ownership_rule_tells_clones_from_own_work() {
+    let id = me();
+    // someone else's repo, cloned
+    assert!(is_foreign(&facts(0, 4405, false, Some("openai")), &id));
+    // my fork with a few patches: 3 of 2198 commits
+    assert!(is_foreign(&facts(3, 2198, true, Some("me")), &id));
+    // a fork I mostly rewrote stays mine
+    assert!(!is_foreign(&facts(50, 100, true, Some("me")), &id));
+    // a team repo under my org with no commits of mine
+    assert!(!is_foreign(&facts(0, 134, false, Some("My-Org")), &id));
+    // local work, no origin
+    assert!(!is_foreign(&facts(0, 0, false, None), &id));
+    // exactly a fifth is enough
+    assert!(!is_foreign(&facts(1, 5, false, Some("other")), &id));
+}
+
+#[test]
+fn owner_is_read_from_https_and_ssh_urls() {
+    assert_eq!(
+        owner_of("https://github.com/openai/codex.git").as_deref(),
+        Some("openai")
+    );
+    assert_eq!(
+        owner_of("git@github.com:me/rust-genai.git").as_deref(),
+        Some("me")
+    );
+    assert_eq!(owner_of(""), None);
+}
+
+#[test]
+fn listing_leaves_foreign_out_unless_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let reg = tmp.path().join("registry.yaml");
+    let a = repo(&tmp.path().join("own"), &[]);
+    let b = repo(&tmp.path().join("clone"), &[]);
+    python_registry(&reg, &[("own", &a), ("clone", &b)], "");
+    let text = std::fs::read_to_string(&reg).unwrap();
+    let i = text.rfind("status: active").unwrap();
+    let marked = format!(
+        "{}status: {FOREIGN}{}",
+        &text[..i],
+        &text[i + "status: active".len()..]
+    );
+    std::fs::write(&reg, marked).unwrap();
+    let r = load(&reg).unwrap().unwrap();
+    assert_eq!(
+        listing(&r, None).unwrap(),
+        vec![format!("own|{}", a.display())]
+    );
+    let named = vec!["clone".to_string()];
+    assert_eq!(
+        listing(&r, Some(&named)).unwrap(),
+        vec![format!("clone|{}", b.display())]
     );
 }

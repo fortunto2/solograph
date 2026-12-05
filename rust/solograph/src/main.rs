@@ -94,6 +94,7 @@ fn print_registry_report(r: &registry::RefreshReport, path: &Path) {
         ("added", &r.added),
         ("removed", &r.removed),
         ("name taken", &r.collisions),
+        ("foreign, not indexed", &r.foreign),
     ] {
         if !list.is_empty() {
             println!("  {label}: {}", list.join(", "));
@@ -130,7 +131,10 @@ fn scan(a: &cli::Args) -> Result<()> {
     let targets: Vec<&registry::Project> = reg
         .projects
         .iter()
-        .filter(|p| project.as_deref().is_none_or(|n| p.name == n))
+        .filter(|p| match project.as_deref() {
+            Some(n) => p.name == n,
+            None => p.status != registry::FOREIGN,
+        })
         .collect();
     if let Some(n) = &project
         && targets.is_empty()

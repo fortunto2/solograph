@@ -1,6 +1,6 @@
 [package]
 name = "solograph"
-version = "0.23.9"
+version = "0.23.10"
 edition = "2024"
 description = "Solograph core: MCP server and search indexes over SQLite FTS5"
 license = "MIT"
