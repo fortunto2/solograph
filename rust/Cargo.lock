@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "solograph"
-version = "0.23.6"
+version = "0.23.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -1624,8 +1624,8 @@ dependencies = [
 
 [[package]]
 name = "solomail"
-version = "0.2.6"
-source = "git+https://github.com/fortunto2/solomail?tag=v0.2.6#86d1d99c301616d74856a0cb113bef931de030d1"
+version = "0.2.7"
+source = "git+https://github.com/fortunto2/solomail?tag=v0.2.7#d58c5420a0e363eff8e18343346603e264e94c2e"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
