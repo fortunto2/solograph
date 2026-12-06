@@ -14,6 +14,7 @@ mod hook;
 mod http;
 mod kb;
 mod mcp_http;
+mod metrics;
 mod paths;
 mod people;
 mod portfolio;

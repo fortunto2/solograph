@@ -176,6 +176,68 @@ pub struct MailSearchArgs {
     n_results: usize,
 }
 
+fn fourteen() -> usize {
+    14
+}
+fn seven() -> usize {
+    7
+}
+fn four() -> usize {
+    4
+}
+fn third() -> f64 {
+    0.3
+}
+fn two() -> f64 {
+    2.0
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MetricsQueryArgs {
+    /// Only this product, e.g. life2film, superduperai, starlapse (the key's second segment)
+    #[serde(default, deserialize_with = "lenient::filter")]
+    product: Option<String>,
+    /// SQL LIKE on the metric key, e.g. "search.life2film.%", "traffic.%.web.people_7d_avg", "store.%installs%"
+    #[serde(default, deserialize_with = "lenient::filter")]
+    metric_like: Option<String>,
+    /// Days back from the latest snapshot (default 14)
+    #[serde(default = "fourteen", deserialize_with = "lenient::usize")]
+    days: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MetricsDigestArgs {
+    /// Baseline: the mean of this many days before the latest (default 7)
+    #[serde(default = "seven", deserialize_with = "lenient::usize")]
+    baseline_days: usize,
+    /// Smallest relative move to report, 0.3 = 30% (default 0.3)
+    #[serde(default = "third")]
+    min_pct: f64,
+    /// Smallest absolute move to report (default 2): small counts move by noise
+    #[serde(default = "two")]
+    min_abs: f64,
+    /// Only this product
+    #[serde(default, deserialize_with = "lenient::filter")]
+    product: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct HypothesesArgs {
+    /// open (default), due (open and past the deadline: read the verdict now), or all
+    #[serde(default, deserialize_with = "lenient::filter")]
+    status: Option<String>,
+    /// Only this product
+    #[serde(default, deserialize_with = "lenient::filter")]
+    product: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct YoutubeFreshArgs {
+    /// Videos published in the last N days (default 4)
+    #[serde(default = "four", deserialize_with = "lenient::usize")]
+    days: usize,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct PeopleSearchArgs {
     /// Words that must all appear in the name, other names or one-line description
@@ -241,6 +303,20 @@ mail_inbox: what matters now and a plan for the rest. Read-only: act on the retu
 const PEOPLE_INSTRUCTIONS: &str = "- people_search: the user's people graph (LinkedIn, Telegram, WhatsApp, mail, \
 event guests): a person by name, company, place or the event they met at; warm before cold; how to write \
 to them (comms) and their time zone.";
+
+/// Added when the metrics db exists.
+const METRICS_INSTRUCTIONS: &str = "- metrics_digest: what moved in the user's product numbers (site traffic, \
+stores, retention, search console, mail) on the latest day; metrics_query: a metric's series; hypotheses: \
+the analytics-loop's bets with the current value against the baseline; youtube_fresh: fresh videos and \
+whether a short took off. Local, read-only; never sum families (traffic is sampled people-days, store is exact).";
+
+/// The metrics tools, over ~/.solo/metrics/metrics.db: only where it exists, only on stdio.
+const METRICS_TOOLS: [&str; 4] = [
+    "metrics_query",
+    "metrics_digest",
+    "hypotheses",
+    "youtube_fresh",
+];
 
 /// The mail tools (solomail's four), served together: only where the index exists, only on stdio.
 const MAIL_TOOLS: [&str; 4] = ["mail_search", "mail_people", "mail_graph", "mail_inbox"];
@@ -340,17 +416,24 @@ impl Solograph {
     }
 
     fn with(write: bool, local: bool) -> Self {
+        let mut tool_router = Self::router(
+            crate::brain::detect().is_some(),
+            write,
+            local && solomail::db_path().exists(),
+            local && crate::people::db_path().exists(),
+        );
+        // Product numbers are personal like the mailbox: same rule.
+        if !(local && crate::metrics::db_path().exists()) {
+            for t in METRICS_TOOLS {
+                tool_router.remove_route(t);
+            }
+        }
         Self {
             kb: Default::default(),
             sessions: Default::default(),
             sources: Default::default(),
             portfolio: Default::default(),
-            tool_router: Self::router(
-                crate::brain::detect().is_some(),
-                write,
-                local && solomail::db_path().exists(),
-                local && crate::people::db_path().exists(),
-            ),
+            tool_router,
         }
     }
 
@@ -630,6 +713,86 @@ impl Solograph {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
+        description = "Series of the user's product numbers from the local metrics db (daily snapshots of the analytics loop: traffic.<product>.<platform>.*, store.*, retention.*, search.*, mailroom.*, errors.*): per key the first and last value in the window, the delta and the delta %, and the points. Filter by product and/or a SQL LIKE on the key. Never sum families: traffic is sampled and people_* are people-days; store is Apple's exact totals. Every answer ends with how fresh each source is."
+    )]
+    async fn metrics_query(
+        &self,
+        Parameters(a): Parameters<MetricsQueryArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            crate::metrics::query(
+                &crate::metrics::db_path(),
+                a.product.as_deref(),
+                a.metric_like.as_deref(),
+                a.days.max(1),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("metrics_query panicked: {e}")));
+        Ok(answer("metrics_query", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "What moved in the user's product numbers: every metric whose latest value differs from the mean of the days before by at least min_pct AND min_abs, biggest relative move first (numerators and denominators skipped). Start here for \"what changed\" before reading series. A move of a few percent on small counts is noise, not a finding."
+    )]
+    async fn metrics_digest(
+        &self,
+        Parameters(a): Parameters<MetricsDigestArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            crate::metrics::digest(
+                &crate::metrics::db_path(),
+                a.baseline_days.max(1),
+                a.min_pct,
+                a.min_abs,
+                a.product.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("metrics_digest panicked: {e}")));
+        Ok(answer("metrics_digest", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "The analytics loop's hypotheses (a change, the metric it should move, the direction, the baseline and the deadline), each with the metric's current value. status=due lists open ones past their deadline: their verdict can be read now."
+    )]
+    async fn hypotheses(
+        &self,
+        Parameters(a): Parameters<HypothesesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            let status = match a.status.as_deref() {
+                Some("due") => "due",
+                Some("all") => "all",
+                _ => "open",
+            };
+            crate::metrics::hypotheses(&crate::metrics::db_path(), status, a.product.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("hypotheses panicked: {e}")));
+        Ok(answer("hypotheses", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Fresh videos on the user's YouTube channels from the live counters (read every 2 h): views, views per hour since the previous reading, age, and for a short the verdict at 24 h: HIT (1000+), ok (300+), flat, early (under 24 h), long (not a short)."
+    )]
+    async fn youtube_fresh(
+        &self,
+        Parameters(a): Parameters<YoutubeFreshArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            crate::metrics::youtube_fresh(&crate::metrics::db_path(), a.days.max(1))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("youtube_fresh panicked: {e}")));
+        Ok(answer("youtube_fresh", out))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "People in the user's mail: how many messages each wrote to the user, how many the user sent them, threads where both wrote, the last date. Filter by part of a name or address. Local index, read-only."
     )]
     async fn mail_people(
@@ -797,6 +960,9 @@ impl ServerHandler for Solograph {
                 if self.tool_router.has_route("mail_search") {
                     text = format!("{text}\n{MAIL_INSTRUCTIONS}");
                 }
+                if self.tool_router.has_route("metrics_digest") {
+                    text = format!("{text}\n{METRICS_INSTRUCTIONS}");
+                }
                 if self.tool_router.has_route("people_search") {
                     text = format!("{text}\n{PEOPLE_INSTRUCTIONS}");
                 }
@@ -862,7 +1028,7 @@ mod tests {
     fn every_served_tool_is_annotated() {
         // Everything on: the same list tools/list returns on stdio with a brain and mail.
         let served = Solograph::router(true, true, true, true).list_all();
-        assert_eq!(served.len(), 12, "a new tool: annotate it, then bump this");
+        assert_eq!(served.len(), 16, "a new tool: annotate it, then bump this");
         let gaps = annotation_gaps(&served);
         assert!(gaps.is_empty(), "{gaps:#?}");
     }
@@ -916,7 +1082,11 @@ mod tests {
         }
         for write in [true, false] {
             let remote = Solograph::remote(write).tool_router;
-            for t in super::MAIL_TOOLS.iter().chain(&["people_search"]) {
+            for t in super::MAIL_TOOLS
+                .iter()
+                .chain(&["people_search"])
+                .chain(&super::METRICS_TOOLS)
+            {
                 assert!(
                     !remote.has_route(t),
                     "mcp-http never serves {t}, whatever SOLOGRAPH_MCP_WRITE says"
