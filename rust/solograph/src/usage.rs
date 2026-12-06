@@ -180,6 +180,18 @@ pub fn record_hint(session: &str, pages: &[String], gate: Option<(f64, bool)>, e
     let _ = append(&dir, &Value::Object(m));
 }
 
+/// The project map the hook put into a session (once per session and project). Logged so
+/// `usage` can say how often the map is shown and what the session asked after it: until
+/// 07.12.2026 it was shown silently and nobody could tell whether it helped.
+pub fn record_map(session: &str, cwd: &Path, chars: usize, elapsed: Duration) {
+    let Some(dir) = dir() else { return };
+    let mut m = base("hook", "project_map", elapsed);
+    m.insert("session".into(), json!(session));
+    m.insert("cwd".into(), json!(cwd.display().to_string()));
+    m.insert("chars".into(), json!(chars));
+    let _ = append(&dir, &Value::Object(m));
+}
+
 /// Every line of the log written in the last `days`, oldest first.
 pub fn read(dir: &Path, days: i64) -> Vec<Value> {
     let since = chrono::Utc::now() - chrono::Duration::days(days);

@@ -528,6 +528,7 @@ fn hook(a: &Args) -> Result<()> {
         &session,
         &state,
     ) {
+        crate::usage::record_map(&session, &cwd, map.chars().count(), started.elapsed());
         parts.push(map);
     }
     if let Some(out) = crate::hook::output(&event, &parts) {
