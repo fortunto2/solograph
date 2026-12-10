@@ -15,7 +15,7 @@ solograph used to be a FalkorDB code graph with vector search on top. Both were 
 - **Vectors (removed in 0.7).** The session index had zero overlap with the transcripts on disk, KB search took 14 s cold and scored results by rank position, source search hung past two minutes. FTS answers in tens of milliseconds and finds 32 of 39 sessions in a known-answer test the vector index found none of.
 - **The structural graph (removed in 0.8).** 781k call edges plus imports, inheritance and session→file edges got zero structural questions from agents in four months: five calls in total, every one "list the projects" or stats. Grep answers those questions as well. On a 1,100-file Rust + Swift repository, `claude -p` with a dedicated code-graph MCP against plain Grep/Read gave the same accuracy in all 8 runs; the call-chain question cost $1.73 against $2.07 (16.5 tool calls against 25), the impact question $0.69 against $0.65.
 
-- **Seven of twelve tools (removed in 0.17).** Below, under 5 MCP tools.
+- **Seven of twelve tools (removed in 0.17).** Below, under MCP tools.
 - **The second implementation (removed in 0.9).** For a day the same 12 tools existed in Rust and in Python. Two implementations of one search drift — the class of bug that kept `session_search` failing for seven weeks — so every read now comes from the binary the MCP server runs, and Python keeps only what writes the sources index.
 
 What stays is what grep cannot do across repositories: one index of every project's definitions, packages and history. The Python environment went from 862 MB to 34 MB; the binary is 31 MB.
@@ -72,7 +72,9 @@ On a prompt it gives the wiki hint, silent unless the prompt names something the
 
 The scrapers are a separate, optional Python CLI: `uv tool install --editable .` gives `solograph-cli index-youtube` and the rest.
 
-## 5 MCP tools
+## MCP tools
+
+Five always (the table below). The rest are listed only when their store exists: two with a brain KB, and on stdio only, four over the mail index, four over the metrics db and one over the people graph (sections below).
 
 | Tool | What it answers |
 |------|-----------------|
@@ -126,6 +128,20 @@ solograph mail sync                                         # = solomail sync
 ```
 
 The MCP tools `mail_search`, `mail_people`, `mail_graph` and `mail_inbox` (solomail's four, all read-only) are listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. Setup, accounts, tokens and how sync works: solomail's README.
+
+### Metrics and people (0.23.8, 0.23.12)
+
+Read-only, stdio only, and listed only where the file exists, as mail is.
+
+| Tool | Store | What it answers |
+|------|-------|-----------------|
+| `metrics_digest` | `~/.solo/metrics/metrics.db` | What moved in the product numbers on the latest day |
+| `metrics_query` | same | One metric's series |
+| `hypotheses` | same | The analytics loop's bets: change, metric, direction, baseline, deadline, and the metric's value now; `status=due` lists the ones whose verdict can be read |
+| `youtube_fresh` | same | Fresh videos and whether a short took off |
+| `people_search` | `people.db` (`SOLOGRAPH_PEOPLE_DB` overrides) | A person by name, company, place or event; every query word must match; ranked by identities, mail, last contact |
+
+The metrics db is filled hourly by a collector outside this repo; solograph only reads it.
 
 ### How the indexes behave
 
