@@ -77,10 +77,7 @@ pub fn summarize(tool: &str, result: &CallToolResult) -> (usize, Vec<String>) {
                     // A repo map is text: its results are the files it lists.
                     Err(_) if tool == "symbol_search" => crate::portfolio::map::listed(&t.text)
                         .into_iter()
-                        .map(|id| match id.split_once('/') {
-                            Some((project, file)) => json!({"project": project, "file": file}),
-                            None => Value::Null,
-                        })
+                        .map(|(project, file)| json!({"project": project, "file": file}))
                         .collect(),
                     Err(_) => vec![Value::Null],
                 })

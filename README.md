@@ -80,7 +80,7 @@ Five always (the table below). The rest are listed only when their store exists:
 |------|-----------------|
 | `session_search` | What was asked and answered in past Claude Code sessions, including ones Claude Code already deleted. The session asking is left out. With a result's `session_id`, it reads that session: the passages that match the query |
 | `kb_search` | Markdown knowledge base: title and summary fields weigh above the body; `path` scopes it (`wiki/`), `expand_graph` adds up to 3 [[wikilinked]] pages |
-| `symbol_search` | Where something is defined, across every project: "montage profile" finds `resolve_montage_profile` and `MontageProfile`. With `mode: "map"` and a `project`: a repo map, that project's files ranked for the question, each with the `line: signature` of its definitions, cut to `budget` tokens (3000) |
+| `symbol_search` | Where something is defined, across every project: "montage profile" finds `resolve_montage_profile` and `MontageProfile`. With `mode: "map"` and a `project`: a repo map, that project's files ranked for the question, each with the `line: signature` of its definitions, cut to `budget` tokens (2700) |
 | `source_search` | Indexed YouTube transcripts (timestamped links), ProductHunt, TrustMRR, Telegram; `related` gives videos sharing a video's topics, no query at all lists the sources and topics |
 | `project_info` | The projects: all of them with stacks and counts, one project's make-up (stack, languages, layers, dependencies), or every project using a `package` |
 

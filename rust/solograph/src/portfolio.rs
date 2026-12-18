@@ -60,15 +60,9 @@ fn migrate(db: &Connection) -> Result<()> {
     if version(&tx)? >= SCHEMA_VERSION {
         return Ok(());
     }
+    // Version 0 has none of them: they are added and the version set in one transaction.
     for (table, column, kind) in MAP_COLUMNS {
-        let has: bool = tx.query_row(
-            "SELECT count(*) FROM pragma_table_info(?) WHERE name = ?",
-            [table, column],
-            |r| r.get(0),
-        )?;
-        if !has {
-            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-        }
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
     }
     tx.execute("UPDATE files SET mtime = NULL", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -116,22 +110,19 @@ fn forget_files(db: &Connection, ids: &[i64]) -> Result<()> {
 /// less the files that define it. Counted from the stored identifier hashes, so a
 /// scan that read one changed file does not read the others again.
 fn count_references(db: &Connection, project: &str) -> Result<()> {
-    let symbols: Vec<(i64, i64, String, Option<i64>)> = db
-        .prepare(
-            "SELECT s.id, s.file_id, s.name, s.refs FROM symbols s JOIN files f ON f.id = s.file_id \
-             WHERE f.project = ?",
-        )?
-        .query_map([project], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    // Per name hash: the files mentioning it, the files defining it.
-    let mut mentions: HashMap<u32, i64> = HashMap::new();
-    let mut defined_in: HashMap<u32, HashSet<i64>> = HashMap::new();
-    for (_, file, name, _) in &symbols {
-        let h = ident_hash(name.as_bytes());
-        mentions.entry(h).or_insert(0);
-        defined_in.entry(h).or_default().insert(*file);
+    // (id, hash of the name, refs as stored)
+    let mut symbols: Vec<(i64, u32, Option<i64>)> = Vec::new();
+    // Per name hash: how many files mention it, and the files that define it.
+    let mut names: HashMap<u32, (i64, HashSet<i64>)> = HashMap::new();
+    let mut stmt = db.prepare(
+        "SELECT s.id, s.file_id, s.name, s.refs FROM symbols s JOIN files f ON f.id = s.file_id \
+         WHERE f.project = ?",
+    )?;
+    let mut rows = stmt.query([project])?;
+    while let Some(r) = rows.next()? {
+        let h = ident_hash(r.get_ref(2)?.as_bytes()?);
+        names.entry(h).or_default().1.insert(r.get(1)?);
+        symbols.push((r.get(0)?, h, r.get(3)?));
     }
     let mut stmt =
         db.prepare("SELECT idents FROM files WHERE project = ? AND idents IS NOT NULL")?;
@@ -140,15 +131,15 @@ fn count_references(db: &Connection, project: &str) -> Result<()> {
         let blob = row.get_ref(0)?.as_blob()?;
         for h in blob.as_chunks::<4>().0 {
             let h = u32::from_le_bytes(*h);
-            if let Some(n) = mentions.get_mut(&h) {
-                *n += 1;
+            if let Some((mentions, _)) = names.get_mut(&h) {
+                *mentions += 1;
             }
         }
     }
     let mut update = db.prepare("UPDATE symbols SET refs = ? WHERE id = ?")?;
-    for (id, _, name, old) in &symbols {
-        let h = ident_hash(name.as_bytes());
-        let refs = (mentions[&h] - defined_in[&h].len() as i64).max(0);
+    for (id, h, old) in &symbols {
+        let (mentions, defined_in) = &names[h];
+        let refs = (mentions - defined_in.len() as i64).max(0);
         if *old != Some(refs) {
             update.execute(params![refs, id])?;
         }

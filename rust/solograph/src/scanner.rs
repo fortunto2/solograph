@@ -280,14 +280,18 @@ pub struct Symbol {
 const SIG_CHARS: usize = 120;
 
 fn signature(source: &[u8], at: usize) -> String {
-    let start = source[..at]
+    // Looked for within a window: in a minified file the line is the whole file,
+    // and scanning it once per definition is quadratic.
+    let lo = at.saturating_sub(4 * SIG_CHARS);
+    let hi = (at + 4 * SIG_CHARS).min(source.len());
+    let start = source[lo..at]
         .iter()
         .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    let end = source[at..]
+        .map_or(lo, |i| lo + i + 1);
+    let end = source[at..hi]
         .iter()
         .position(|&b| b == b'\n')
-        .map_or(source.len(), |i| at + i);
+        .map_or(hi, |i| at + i);
     let line = String::from_utf8_lossy(&source[start..end]);
     let line = line.trim().trim_end_matches('{').trim_end();
     line.chars().take(SIG_CHARS).collect()

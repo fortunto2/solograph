@@ -9,14 +9,14 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow};
 use rusqlite::OptionalExtension;
 
 use super::Portfolio;
 use crate::text::{split_identifier, terms_of};
 
 /// Tokens a map may take unless the caller says otherwise.
-pub const DEFAULT_BUDGET: usize = 3000;
+pub const DEFAULT_BUDGET: usize = 2700;
 /// The smallest budget honoured: below it not even one file fits beside the header.
 const MIN_BUDGET: usize = 200;
 /// How much a file's references lift its query match: a file half the project
@@ -42,7 +42,7 @@ pub fn tokens(text: &str) -> usize {
     (text.len() * 2).div_ceil(7)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Def {
     pub name: String,
     pub kind: String,
@@ -52,7 +52,7 @@ pub struct Def {
     pub refs: i64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct File {
     pub project: String,
     pub path: String,
@@ -142,29 +142,34 @@ pub fn rank(files: &[File], terms: &[Term]) -> Vec<Ranked> {
             *definers.entry((&f.project, &d.name)).or_insert(0.0) += 1.0;
         }
     }
-    let masks: Vec<(u32, Vec<u32>)> = files
+    // Per file: the terms its path holds, the terms its names hold, and each name's own.
+    let masks: Vec<(u32, u32, Vec<u32>)> = files
         .iter()
         .map(|f| {
-            let defs = f
-                .defs
-                .iter()
-                .map(|d| mask(&split_identifier(&d.name), terms))
-                .collect();
-            (mask(&path_words(&f.path), terms), defs)
+            let defs: Vec<u32> = if terms.is_empty() {
+                vec![0; f.defs.len()]
+            } else {
+                f.defs
+                    .iter()
+                    .map(|d| mask(&split_identifier(&d.name), terms))
+                    .collect()
+            };
+            let named = defs.iter().fold(0, |a, m| a | m);
+            (mask(&path_words(&f.path), terms), named, defs)
         })
         .collect();
     // Rarer terms weigh more; a term no file holds weighs nothing.
-    let idf: Vec<f64> = (0..terms.len())
-        .map(|i| {
-            let df = masks
-                .iter()
-                .filter(|(p, d)| (p | d.iter().fold(0, |a, m| a | m)) >> i & 1 == 1)
-                .count();
-            if df == 0 {
-                0.0
-            } else {
-                (1.0 + files.len() as f64 / df as f64).ln()
-            }
+    let mut df = vec![0usize; terms.len()];
+    for (path, named, _) in &masks {
+        for (i, n) in df.iter_mut().enumerate() {
+            *n += ((path | named) >> i & 1) as usize;
+        }
+    }
+    let idf: Vec<f64> = df
+        .iter()
+        .map(|&n| match n {
+            0 => 0.0,
+            n => (1.0 + files.len() as f64 / n as f64).ln(),
         })
         .collect();
     let sum = |m: u32| -> f64 {
@@ -176,8 +181,7 @@ pub fn rank(files: &[File], terms: &[Term]) -> Vec<Ranked> {
     let all: f64 = idf.iter().sum();
     let mut out: Vec<Ranked> = Vec::new();
     for (i, f) in files.iter().enumerate() {
-        let (path, defs) = &masks[i];
-        let named = defs.iter().fold(0, |a, m| a | m);
+        let (path, named, defs) = &masks[i];
         let def_match: Vec<f64> = defs.iter().map(|&m| sum(m)).collect();
         // One name holding the words together beats the same words scattered.
         let best = def_match.iter().copied().fold(0.0, f64::max);
@@ -186,7 +190,7 @@ pub fn rank(files: &[File], terms: &[Term]) -> Vec<Ranked> {
         } else {
             0.0
         };
-        let matched = (PATH_LIFT * sum(*path) + sum(named) + best) * (0.5 + covered);
+        let matched = (PATH_LIFT * sum(*path) + sum(*named) + best) * (0.5 + covered);
         let refs: f64 = f
             .defs
             .iter()
@@ -319,8 +323,8 @@ pub fn render(
     format!("{header}{body}{note}")
 }
 
-/// The files a map lists, as `project/path`: what the usage log records.
-pub fn listed(map: &str) -> Vec<String> {
+/// The files a map lists, as (project, path): what the usage log records.
+pub fn listed(map: &str) -> Vec<(String, String)> {
     let scope = map
         .strip_prefix("# map of ")
         .and_then(|h| h.split_once(": "))
@@ -328,8 +332,8 @@ pub fn listed(map: &str) -> Vec<String> {
     map.lines()
         .filter(|l| !l.is_empty() && !l.starts_with(['#', ' ']))
         .map(|l| match l.split_once(": ") {
-            Some((project, path)) if scope == "all projects" => format!("{project}/{path}"),
-            _ => format!("{scope}/{l}"),
+            Some((project, path)) if scope == "all projects" => (project.into(), path.into()),
+            _ => (scope.into(), l.into()),
         })
         .collect()
 }
@@ -338,62 +342,54 @@ impl Portfolio {
     /// The repo map for `query` (empty: the most referred-to files) over one
     /// project, or over every project when `project` is None.
     pub fn repo_map(&self, query: &str, project: Option<&str>, budget: usize) -> Result<String> {
-        let project = match project {
-            Some(p) => {
-                let known: Option<String> = self
-                    .db
+        let project = project
+            .map(|p| {
+                self.db
                     .query_row(
                         "SELECT name FROM projects WHERE name = ?1 OR lower(name) = lower(?1) \
                          ORDER BY name = ?1 DESC LIMIT 1",
                         [p],
-                        |r| r.get(0),
+                        |r| r.get::<_, String>(0),
                     )
-                    .optional()?;
-                match known {
-                    Some(name) => Some(name),
-                    None => bail!("Project '{p}' not found."),
-                }
-            }
-            None => None,
-        };
+                    .optional()?
+                    .ok_or_else(|| anyhow!("Project '{p}' not found."))
+            })
+            .transpose()?;
         let scope = if project.is_some() {
             " WHERE f.project = ?1"
         } else {
             ""
         };
-        let bind: Vec<&str> = project.iter().map(String::as_str).collect();
-        let mut files: Vec<File> = Vec::new();
-        let mut at: HashMap<i64, usize> = HashMap::new();
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT f.id, f.project, f.path FROM files f{scope}"
-        ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(&bind))?;
-        while let Some(r) = rows.next()? {
-            at.insert(r.get(0)?, files.len());
-            files.push(File {
-                project: r.get(1)?,
-                path: r.get(2)?,
-                defs: Vec::new(),
-            });
-        }
         // A store scanned before maps has no depth, sig or refs: every definition
         // then counts as top-level, shown as `kind name`, until the next scan.
         let mut stmt = self.db.prepare(&format!(
-            "SELECT s.file_id, s.name, s.kind, s.line, s.depth, s.sig, s.refs \
-             FROM symbols s JOIN files f ON f.id = s.file_id{scope} ORDER BY s.file_id, s.line, s.id"
+            "SELECT f.id, f.project, f.path, s.name, s.kind, s.line, s.depth, s.sig, s.refs \
+             FROM files f LEFT JOIN symbols s ON s.file_id = f.id{scope} ORDER BY f.id, s.line, s.id"
         ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(&bind))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(project.iter()))?;
+        let mut files: Vec<File> = Vec::new();
+        let mut last: Option<i64> = None;
         while let Some(r) = rows.next()? {
-            let Some(&i) = at.get(&r.get(0)?) else {
+            let id: i64 = r.get(0)?;
+            if last != Some(id) {
+                last = Some(id);
+                files.push(File {
+                    project: r.get(1)?,
+                    path: r.get(2)?,
+                    defs: Vec::new(),
+                });
+            }
+            // A file with no definitions comes as one row of NULLs.
+            let Some(name) = r.get::<_, Option<String>>(3)? else {
                 continue;
             };
-            files[i].defs.push(Def {
-                name: r.get(1)?,
-                kind: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                line: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                depth: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                sig: r.get(5)?,
-                refs: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+            files.last_mut().expect("pushed above").defs.push(Def {
+                name,
+                kind: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                line: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                depth: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                sig: r.get(7)?,
+                refs: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
             });
         }
         let terms = query_terms(query);
@@ -545,8 +541,14 @@ mod tests {
     #[test]
     fn the_listed_files_are_read_back_for_the_usage_log() {
         let one = "# map of video: 2 of 9 files, best first; x\nsrc/a.py\n  1: def a():\n# no query match below\nsrc/b.py\n";
-        assert_eq!(listed(one), ["video/src/a.py", "video/src/b.py"]);
+        let pairs = |m: &str| -> Vec<String> {
+            listed(m)
+                .into_iter()
+                .map(|(p, f)| format!("{p} {f}"))
+                .collect()
+        };
+        assert_eq!(pairs(one), ["video src/a.py", "video src/b.py"]);
         let all = "# map of all projects: 1 of 9 files\nvideo: src/a.py\n  1: def a():\n";
-        assert_eq!(listed(all), ["video/src/a.py"]);
+        assert_eq!(pairs(all), ["video src/a.py"]);
     }
 }
