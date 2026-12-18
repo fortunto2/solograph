@@ -1700,7 +1700,7 @@ dependencies = [
 [[package]]
 name = "solomail"
 version = "0.2.12"
-source = "git+https://github.com/fortunto2/solomail?rev=0740941#0740941ec3dc091801f6aef1d9bd8e5184992b34"
+source = "git+https://github.com/fortunto2/solomail?rev=fde400e#fde400ee8f4e7c4abff64b1484e5cd5ef2a55e4f"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
