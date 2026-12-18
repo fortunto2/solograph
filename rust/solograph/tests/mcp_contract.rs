@@ -199,10 +199,14 @@ fn every_tool_answers() {
         json!({"query": "montage profile", "mode": "map", "project": "video", "budget": 500}),
     );
     assert!(map.get("structuredContent").is_none_or(Value::is_null));
-    assert_eq!(
-        map["content"][0]["text"],
-        "# map of video: 1 of 1 files, 1 match \"montage profile\", best first; each line is `line: signature`\n\
-         montage.py\n  1: class MontageProfile:\n  4: def resolve_montage_profile():\n"
+    // The wording of a map is pinned in portfolio/tests.rs; here, that one arrives.
+    let text = map["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("# map of video: 1 of 1 files")
+            && text.ends_with(
+                "montage.py\n  1: class MontageProfile:\n  4: def resolve_montage_profile():\n"
+            ),
+        "{text}"
     );
     let bad = c.rpc(
         "tools/call",

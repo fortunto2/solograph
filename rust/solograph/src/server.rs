@@ -624,7 +624,7 @@ impl Solograph {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Find where something is defined, across every project in the portfolio.\n\nSearches function, class and protocol names by their words: \"montage profile\"\nfinds resolve_montage_profile and MontageProfile. All words rank above some\nwords; an exact name comes first. Returns project, file:line and kind.\nInside one repo, Grep answers more (callers, usages).\n\nmode \"map\": a repo map instead, as text. The files of `project` (its registry name;\nevery project when omitted) ranked by how well their paths and definitions match\n`query` and by how many other files refer to what they define, each with the\n`line: signature` of its top-level definitions and of the methods the query names,\ncut to `budget` tokens (default 2700). Use it first for \"where is X handled\" or\n\"how is Y laid out\" in a repository you have not read: it stands in for the first\nround of Grep and file listing, then Read the lines it points at. An empty query\ngives the most referred-to files. Use plain search when you know the name and want\nits definition, and Grep for callers and usages."
+        description = "Find where something is defined, across every project in the portfolio.\n\nSearches function, class and protocol names by their words: \"montage profile\"\nfinds resolve_montage_profile and MontageProfile. All words rank above some\nwords; an exact name comes first. Returns project, file:line and kind.\nInside one repo, Grep answers more (callers, usages).\n\nmode \"map\": a repo map instead, as text. The files of `project` (its registry name;\nevery project when omitted) ranked by how well their paths and definitions match\n`query` and by how many other files refer to what they define, each with the\n`line: signature` of its top-level definitions and of the methods the query names,\ncut to `budget` tokens. Use it first for \"where is X handled\" or\n\"how is Y laid out\" in a repository you have not read: it stands in for the first\nround of Grep and file listing, then Read the lines it points at. An empty query\ngives the most referred-to files. Use plain search when you know the name and want\nits definition, and Grep for callers and usages."
     )]
     async fn symbol_search(
         &self,
@@ -1138,7 +1138,10 @@ mod tests {
         let s: SymbolSearchArgs =
             serde_json::from_value(json!({"query": "x", "project": "", "kind": " "})).unwrap();
         assert_eq!((s.project, s.kind, s.n_results), (None, None, 20));
-        assert_eq!((s.mode, s.budget), (None, 2700));
+        assert_eq!(
+            (s.mode, s.budget),
+            (None, crate::portfolio::map::DEFAULT_BUDGET)
+        );
         let m: SymbolSearchArgs =
             serde_json::from_value(json!({"query": "", "mode": "map", "budget": "800"})).unwrap();
         assert_eq!((m.mode.as_deref(), m.budget), (Some("map"), 800));

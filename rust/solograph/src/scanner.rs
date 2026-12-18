@@ -297,8 +297,11 @@ fn signature(source: &[u8], at: usize) -> String {
     line.chars().take(SIG_CHARS).collect()
 }
 
+/// A node's byte range.
+type Span = (usize, usize);
+
 /// For each byte range, how many of the others strictly contain it (capped at 2).
-fn depths(ranges: &[(usize, usize)]) -> Vec<i64> {
+fn depths(ranges: &[Span]) -> Vec<i64> {
     let mut order: Vec<usize> = (0..ranges.len()).collect();
     order.sort_by_key(|&i| (ranges[i].0, std::cmp::Reverse(ranges[i].1)));
     let mut out = vec![0; ranges.len()];
@@ -334,23 +337,11 @@ pub fn ident_hashes(source: &[u8]) -> Vec<u32> {
     if source.len() > IDENT_MAX_BYTES {
         return Vec::new();
     }
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < source.len() {
-        if !word(source[i]) {
-            i += 1;
-            continue;
-        }
-        let end = source[i..]
-            .iter()
-            .position(|&b| !word(b))
-            .map_or(source.len(), |n| i + n);
-        if end - i >= 3 && !source[i].is_ascii_digit() {
-            out.push(ident_hash(&source[i..end]));
-        }
-        i = end;
-    }
+    let mut out: Vec<u32> = source
+        .split(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .filter(|w| w.len() >= 3 && !w[0].is_ascii_digit())
+        .map(ident_hash)
+        .collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -382,7 +373,9 @@ impl SymbolExtractor {
     /// a name first appears, each group in document order — as Python's
     /// `QueryCursor.captures()` dict comes out.
     pub fn extract(&mut self, path: &Path, lang: &'static str) -> Vec<Symbol> {
-        std::fs::read(path).map_or_else(|_| Vec::new(), |source| self.extract_source(&source, lang))
+        std::fs::read(path)
+            .map(|source| self.extract_source(&source, lang))
+            .unwrap_or_default()
     }
 
     /// `extract` on bytes already read: a scan reads each file once.
@@ -394,9 +387,9 @@ impl SymbolExtractor {
             return Vec::new();
         };
         let names = query.capture_names();
-        let mut groups: Vec<(u32, Vec<(usize, Symbol)>)> = Vec::new();
-        // The node each name belongs to: nesting is read off these ranges.
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        // Each name with the byte range of the node it belongs to: nesting is read
+        // off the ranges.
+        let mut groups: Vec<(u32, Vec<(Span, Symbol)>)> = Vec::new();
         let mut cursor = QueryCursor::new();
         let mut caps = cursor.captures(query, tree.root_node(), source);
         while let Some((m, idx)) = caps.next() {
@@ -424,22 +417,18 @@ impl SymbolExtractor {
                 sig: signature(source, cap.node.start_byte()),
             };
             let def = cap.node.parent().unwrap_or(cap.node);
-            ranges.push((def.start_byte(), def.end_byte()));
-            let at = ranges.len() - 1;
+            let found = ((def.start_byte(), def.end_byte()), sym);
             match groups.iter_mut().find(|(i, _)| *i == cap.index) {
-                Some((_, g)) => g.push((at, sym)),
-                None => groups.push((cap.index, vec![(at, sym)])),
+                Some((_, g)) => g.push(found),
+                None => groups.push((cap.index, vec![found])),
             }
         }
-        let depths = depths(&ranges);
-        groups
-            .into_iter()
-            .flat_map(|(_, g)| g)
-            .map(|(at, mut s)| {
-                s.depth = depths[at];
-                s
-            })
-            .collect()
+        let (ranges, mut symbols): (Vec<_>, Vec<Symbol>) =
+            groups.into_iter().flat_map(|(_, g)| g).unzip();
+        for (s, depth) in symbols.iter_mut().zip(depths(&ranges)) {
+            s.depth = depth;
+        }
+        symbols
     }
 }
 

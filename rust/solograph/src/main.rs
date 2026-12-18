@@ -46,7 +46,7 @@ Usage:
   solograph symbols QUERY [-p P] [-k KIND] [-n N]   where something is defined, every project
   solograph symbols --map [QUERY] [-p P] [--budget N]   a repo map: the files that match QUERY,
                                           most referred-to first, with their signatures,
-                                          cut to N tokens (2700)
+                                          cut to N tokens
   solograph sessions QUERY [-p P] [-n N] [--session ID]   past Claude Code sessions, full
                                           text; --session reads that one found session for QUERY
   solograph kb QUERY [--path P | --pages] [--type T] [--graph] [-n N]   the knowledge base:

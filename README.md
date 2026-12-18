@@ -80,7 +80,7 @@ Five always (the table below). The rest are listed only when their store exists:
 |------|-----------------|
 | `session_search` | What was asked and answered in past Claude Code sessions, including ones Claude Code already deleted. The session asking is left out. With a result's `session_id`, it reads that session: the passages that match the query |
 | `kb_search` | Markdown knowledge base: title and summary fields weigh above the body; `path` scopes it (`wiki/`), `expand_graph` adds up to 3 [[wikilinked]] pages |
-| `symbol_search` | Where something is defined, across every project: "montage profile" finds `resolve_montage_profile` and `MontageProfile`. With `mode: "map"` and a `project`: a repo map, that project's files ranked for the question, each with the `line: signature` of its definitions, cut to `budget` tokens (2700) |
+| `symbol_search` | Where something is defined, across every project: "montage profile" finds `resolve_montage_profile` and `MontageProfile`. With `mode: "map"` and a `project`: a repo map, that project's files ranked for the question, each with the `line: signature` of its definitions, cut to `budget` tokens |
 | `source_search` | Indexed YouTube transcripts (timestamped links), ProductHunt, TrustMRR, Telegram; `related` gives videos sharing a video's topics, no query at all lists the sources and topics |
 | `project_info` | The projects: all of them with stacks and counts, one project's make-up (stack, languages, layers, dependencies), or every project using a `package` |
 
@@ -226,7 +226,7 @@ error, not a silent default. The same file's `scope:` key is the portfolio scan'
 
 ```bash
 solograph symbols "auth middleware" [-p my-app]    # definitions across every project
-solograph symbols --map "where is auth checked" -p my-app [--budget 2700]   # repo map
+solograph symbols --map "where is auth checked" -p my-app [--budget N]   # repo map
 solograph sessions "webhook retry" [-p my-app]     # past sessions, archived ones too
 solograph sessions "webhook retry" --session ID    # read one found session for the query
 solograph kb "privacy architecture" [--path wiki/] # the knowledge base (KB_PATH, else cwd)
@@ -277,7 +277,7 @@ Every store is per-registration, so one install serves several profiles (say a p
 
 It exists because of a measurement (Dec 2026, 20 hard "where is X" questions from real sessions in a large TypeScript and Python repository, one headless agent run per arm): grep alone already found 0.90–1.00 of the answers, a list of matching definitions added nothing and cost 12% more, and a query-ranked map took 1.9 tool calls off each question (−40%) and 25% of the tokens at equal recall. A summary index written by a model and embeddings were measured too and are not built.
 
-What it cost here (18 Dec 2026, 195 projects, 30.7k files, 195k definitions): the store grew from 29.8 to 66.6 MB (identifier hashes 20 MB, signatures 9.6 MB), a scan from scratch went from 40.4 to 34.0 s (each file is now read once, not twice), a map of one project takes 9–11 ms and of every project 285 ms. `scripts/repomap-check.py` asks 16 questions with a known answer file in this repository: 16 of 16 in the 3000-token map, 13 in the first three. A store from an older version gains the columns on first open and re-reads every file on the next scan.
+What it cost here (18 Dec 2026, 195 projects, 30.7k files, 195k definitions): the store grew from 29.8 to 66.6 MB (identifier hashes 20 MB, signatures 9.6 MB), a scan from scratch went from 40.4 to 34.0 s (each file is now read once, not twice), a map of one project takes 9–11 ms and of every project 285 ms. `scripts/repomap-check.py BIN DB [BUDGET]` asks 16 questions with a known answer file in this repository: at 3000 tokens, 16 of 16 in the map, 13 in the first three. A store from an older version gains the columns on first open and re-reads every file on the next scan.
 
 ## Sources
 

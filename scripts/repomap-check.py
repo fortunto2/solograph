@@ -30,12 +30,12 @@ QUESTIONS = [
 
 def main() -> None:
     binary, db = sys.argv[1], sys.argv[2]
-    budget = sys.argv[3] if len(sys.argv) > 3 else "3000"
+    budget = ["--budget", sys.argv[3]] if len(sys.argv) > 3 else []
     env = dict(os.environ, SOLOGRAPH_PORTFOLIO_DB=db, SOLOGRAPH_LOG="off")
     found = top3 = 0
     reciprocal = 0.0
     for question, want in QUESTIONS:
-        cmd = [binary, "symbols", "--map", question, "-p", "solograph", "--budget", budget]
+        cmd = [binary, "symbols", "--map", question, "-p", "solograph", *budget]
         out = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout
         files = [line for line in out.splitlines() if line and line[0] not in "# "]
         rank = next((i + 1 for i, f in enumerate(files) if want in f), None)

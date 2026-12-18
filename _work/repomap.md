@@ -46,7 +46,7 @@ Owner: solo (Rustam, 2026-12-18). A loop with a metric.
 | `symbols "scan project" -p solograph` | 13 ms | 18 ms |
 | `explain life2film` | 13 ms | 8 ms |
 | map, one project (83 and 1.7k files) | | 9-11 ms |
-| map, every project | | 285 ms |
+| map, every project | | 285 ms (280 ms CPU after 0.24.2, was 340) |
 
 One run each for the scans, median of 7 for the queries; the second scan in each pair ran on a warm
 file cache, so read the scan times as "not slower", not as a speed-up.
@@ -64,6 +64,17 @@ one LEFT JOIN instead of two queries, `listed()` returns pairs, a name hashed on
 -6 net lines; 8 of 8 maps byte-identical to 0.24.0 on the live store. Not applied: skipping names
 nested two deep (it changed the ranking), a shared stop-word list with kb/hint.rs (different jobs),
 a `mode` enum (an empty string must still mean "search").
+
+## Second simplify pass (18 Dec 2026, 0.24.2)
+Applied: definitions ordered by line in Rust instead of SQL (the three-key ORDER BY built a
+temporary B-tree: all-projects map 340 -> 280 ms CPU); `Portfolio::resolve` and `not_found` shared by
+the map and `explain`; budget and ranking numbers named (`HEADER_ROOM`, `FILE_SHARE`,
+`COVERAGE_FLOOR`, `DIVIDER`); the default budget written in the constant and the schema comment only;
+`block` formats each line once; `ident_hashes` and `extract_source` shorter; the MCP contract test no
+longer pins the header wording. Checked against 0.24.1: 10 of 10 maps byte-identical, and two fresh
+scans (old and new binary, 195,299 definitions) give the same rows and identifier hashes.
+Not applied: a cache of split names (118k distinct of 195k, the map would eat the gain); making
+`project_info` in server.rs call `resolve` (it needs the registry entry, a different lookup).
 
 ## Open
 - The eval owner's second rerun at 2700 tokens: tool calls, tokens, recall.

@@ -147,6 +147,11 @@ fn count_references(db: &Connection, project: &str) -> Result<()> {
     Ok(())
 }
 
+/// What every read answers for a name the store does not hold.
+pub fn not_found(project: &str) -> String {
+    format!("Project '{project}' not found.")
+}
+
 fn dir_key(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
     match parts.len() {
@@ -168,6 +173,20 @@ impl Portfolio {
         db.execute_batch(SCHEMA)?;
         migrate(&db)?;
         Ok(Self { db })
+    }
+
+    /// A project's name as stored, found in any case; the exact spelling wins.
+    pub fn resolve(&self, name: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT name FROM projects WHERE name = ?1 OR lower(name) = lower(?1) \
+                 ORDER BY name = ?1 DESC LIMIT 1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Upsert registry entries; with `prune`, drop projects no longer listed. Returns the dropped names.

@@ -49,7 +49,7 @@ impl Portfolio {
             )
             .optional()?;
         let Some((stacks, description)) = row else {
-            return Ok(Err(format!("Project '{project}' not found.")));
+            return Ok(Err(super::not_found(project)));
         };
         let files: Vec<(String, Option<String>, Option<i64>)> = db
             .prepare("SELECT id, path, lang, lines FROM files WHERE project = ?")?

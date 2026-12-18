@@ -10,9 +10,8 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
-use rusqlite::OptionalExtension;
 
-use super::Portfolio;
+use super::{Portfolio, not_found};
 use crate::text::{split_identifier, terms_of};
 
 /// Tokens a map may take unless the caller says otherwise.
@@ -27,6 +26,16 @@ const REFERENCE_LIFT: f64 = 0.15;
 /// answer in this repository the answer's mean reciprocal rank went 0.73 → 0.78
 /// (0.84 at 3, not taken: one repository, questions asked module by module).
 const PATH_LIFT: f64 = 2.0;
+/// A file that holds only some of the query's words keeps this share of its match;
+/// one that holds them all keeps this plus one.
+const COVERAGE_FLOOR: f64 = 0.5;
+/// Tokens kept for the header and the closing note, written when the counts are known.
+const HEADER_ROOM: usize = 60;
+/// No one file takes the map: each gets at most this share of the budget, so a
+/// dozen files fit at least.
+const FILE_SHARE: usize = 12;
+/// Printed where the files that match the query end.
+const DIVIDER: &str = "# no query match below: the most referred-to files\n";
 /// More query terms than this are ignored: a term is one bit of a mask.
 const MAX_TERMS: usize = 16;
 
@@ -190,7 +199,7 @@ pub fn rank(files: &[File], terms: &[Term]) -> Vec<Ranked> {
         } else {
             0.0
         };
-        let matched = (PATH_LIFT * sum(*path) + sum(*named) + best) * (0.5 + covered);
+        let matched = (PATH_LIFT * sum(*path) + sum(*named) + best) * (COVERAGE_FLOOR + covered);
         let refs: f64 = f
             .defs
             .iter()
@@ -226,18 +235,7 @@ fn block(f: &File, r: &Ranked, title: &str, room: usize) -> String {
         .collect();
     // An HCL block's two labels are two definitions on one line: print it once.
     shown.dedup_by_key(|i| f.defs[*i].line);
-    let line = |i: usize| {
-        let d = &f.defs[i];
-        let sig = d
-            .sig
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{} {}", d.kind, d.name));
-        let pad = if d.depth == 0 { "  " } else { "    " };
-        format!("{pad}{}: {sig}\n", d.line)
-    };
-    let mut by_worth = shown.clone();
-    by_worth.sort_by(|&a, &b| {
+    shown.sort_by(|&a, &b| {
         r.def_match[b]
             .total_cmp(&r.def_match[a])
             .then(f.defs[b].refs.cmp(&f.defs[a].refs))
@@ -245,20 +243,26 @@ fn block(f: &File, r: &Ranked, title: &str, room: usize) -> String {
     });
     let more = |n: usize| format!("  … +{n} more\n");
     let mut used = tokens(title) + 1;
-    let mut kept: Vec<usize> = Vec::new();
-    for (n, &i) in by_worth.iter().enumerate() {
-        let cost = tokens(&line(i));
-        let rest = by_worth.len() - n - 1;
+    let mut kept: Vec<(i64, String)> = Vec::new();
+    for (n, &i) in shown.iter().enumerate() {
+        let d = &f.defs[i];
+        let sig = match d.sig.as_deref() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => format!("{} {}", d.kind, d.name),
+        };
+        let pad = if d.depth == 0 { "  " } else { "    " };
+        let line = format!("{pad}{}: {sig}\n", d.line);
+        let rest = shown.len() - n - 1;
         let tail = if rest > 0 { tokens(&more(rest)) } else { 0 };
-        if used + cost + tail > room {
+        if used + tokens(&line) + tail > room {
             break;
         }
-        used += cost;
-        kept.push(i);
+        used += tokens(&line);
+        kept.push((d.line, line));
     }
-    kept.sort_by_key(|&i| f.defs[i].line);
+    kept.sort_by_key(|k| k.0);
     let mut out = format!("{title}\n");
-    out.extend(kept.iter().map(|&i| line(i)));
+    out.extend(kept.iter().map(|k| k.1.as_str()));
     if kept.len() < shown.len() {
         out.push_str(&more(shown.len() - kept.len()));
     }
@@ -275,34 +279,30 @@ pub fn render(
     budget: usize,
 ) -> String {
     let budget = budget.max(MIN_BUDGET);
-    // The header is written last, when the counts are known; its room is kept.
-    let mut left = budget.saturating_sub(60);
-    // No one file takes the map: at the default budget at least a dozen files fit.
-    let per_file = (budget / 12).max(100);
+    let mut left = budget - HEADER_ROOM;
+    let per_file = (budget / FILE_SHARE).max(100);
     let matched = ranked.iter().filter(|r| r.score > 0.0).count();
     let mut body = String::new();
     let mut shown = 0;
     for (n, r) in ranked.iter().enumerate() {
         let f = &files[r.file];
-        let title = match project {
-            Some(_) => f.path.clone(),
-            None => format!("{}: {}", f.project, f.path),
-        };
-        let divider = if n == matched && matched > 0 {
-            "# no query match below: the most referred-to files\n"
+        let title = if project.is_some() {
+            f.path.clone()
         } else {
-            ""
+            format!("{}: {}", f.project, f.path)
         };
-        if tokens(&title) + tokens(divider) + 12 > left {
+        let divider = if n > 0 && n == matched { DIVIDER } else { "" };
+        let divided = tokens(divider);
+        if tokens(&title) + divided + 12 > left {
             break;
         }
-        let b = block(f, r, &title, left.min(per_file) - tokens(divider));
-        left = left.saturating_sub(tokens(&b) + tokens(divider));
+        let b = block(f, r, &title, left.min(per_file) - divided);
+        left = left.saturating_sub(tokens(&b) + divided);
         body.push_str(divider);
         body.push_str(&b);
         shown += 1;
     }
-    let scope = project.map_or_else(|| "all projects".to_string(), str::to_string);
+    let scope = project.unwrap_or("all projects");
     let asked = if query.trim().is_empty() {
         String::new()
     } else {
@@ -343,17 +343,7 @@ impl Portfolio {
     /// project, or over every project when `project` is None.
     pub fn repo_map(&self, query: &str, project: Option<&str>, budget: usize) -> Result<String> {
         let project = project
-            .map(|p| {
-                self.db
-                    .query_row(
-                        "SELECT name FROM projects WHERE name = ?1 OR lower(name) = lower(?1) \
-                         ORDER BY name = ?1 DESC LIMIT 1",
-                        [p],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| anyhow!("Project '{p}' not found."))
-            })
+            .map(|p| self.resolve(p)?.ok_or_else(|| anyhow!(not_found(p))))
             .transpose()?;
         let scope = if project.is_some() {
             " WHERE f.project = ?1"
@@ -364,7 +354,7 @@ impl Portfolio {
         // then counts as top-level, shown as `kind name`, until the next scan.
         let mut stmt = self.db.prepare(&format!(
             "SELECT f.id, f.project, f.path, s.name, s.kind, s.line, s.depth, s.sig, s.refs \
-             FROM files f LEFT JOIN symbols s ON s.file_id = f.id{scope} ORDER BY f.id, s.line, s.id"
+             FROM files f LEFT JOIN symbols s ON s.file_id = f.id{scope} ORDER BY f.id, s.id"
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(project.iter()))?;
         let mut files: Vec<File> = Vec::new();
@@ -391,6 +381,11 @@ impl Portfolio {
                 sig: r.get(7)?,
                 refs: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
             });
+        }
+        // By line here, not in the query: there it costs a temporary B-tree over
+        // every row (65 of 360 ms for all projects); ties keep the order of ids.
+        for f in &mut files {
+            f.defs.sort_by_key(|d| d.line);
         }
         let terms = query_terms(query);
         let ranked = rank(&files, &terms);

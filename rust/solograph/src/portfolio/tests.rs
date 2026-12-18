@@ -259,6 +259,7 @@ fn explain_says_what_a_project_is_made_of() {
         pf.explain("nope").unwrap().unwrap_err(),
         "Project 'nope' not found."
     );
+    assert_eq!(pf.resolve("VIDEO").unwrap().as_deref(), Some("video"));
 }
 
 #[test]
@@ -350,7 +351,7 @@ fn a_store_from_before_maps_gains_its_columns_and_is_read_again() {
     let p = project(t.path(), "video", &VIDEO);
     let db = t.path().join("portfolio.db");
     {
-        let mut pf = scanned(t.path(), std::slice::from_ref(&p));
+        let pf = scanned(t.path(), std::slice::from_ref(&p));
         // The store as 0.23 left it: no map columns, version 0.
         pf.db
             .execute_batch(
@@ -359,7 +360,6 @@ fn a_store_from_before_maps_gains_its_columns_and_is_read_again() {
                  PRAGMA user_version = 0;",
             )
             .unwrap();
-        let _ = &mut pf;
     }
     let mut pf = Portfolio::open(Some(&db)).unwrap();
     assert!(
