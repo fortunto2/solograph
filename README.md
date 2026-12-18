@@ -226,7 +226,7 @@ error, not a silent default. The same file's `scope:` key is the portfolio scan'
 
 ```bash
 solograph symbols "auth middleware" [-p my-app]    # definitions across every project
-solograph symbols --map "where is auth checked" -p my-app [--budget 3000]   # repo map
+solograph symbols --map "where is auth checked" -p my-app [--budget 2700]   # repo map
 solograph sessions "webhook retry" [-p my-app]     # past sessions, archived ones too
 solograph sessions "webhook retry" --session ID    # read one found session for the query
 solograph kb "privacy architecture" [--path wiki/] # the knowledge base (KB_PATH, else cwd)

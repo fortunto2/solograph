@@ -6,7 +6,10 @@ Owner: solo (Rustam, 2026-12-18). A loop with a metric.
   questions (their arm, headless `claude -p`). Their baseline for a query-ranked map built outside
   solograph: -1.9 tool calls (-40%), -25% tokens against grep alone, recall equal.
 - **Evaluator (theirs, fixed):** the eval arm rerun with
-  `symbol_search {query, mode: "map", project}`. Asked 18 Dec 2026; result pending.
+  `symbol_search {query, mode: "map", project}`. Asked 18 Dec 2026.
+- **First rerun (eval owner, 18 Dec 2026, one run, commit c0ec6ac):** recall 1.00, tool calls
+  halved, output about 10% heavier than their prototype map. Default budget 3000 -> 2700 to close
+  that gap; second rerun pending.
 - **Local checks (ours):** `scripts/repomap-check.py BIN DB` (rank of the known answer file, 16
   questions on this repository) and the timings below.
 
@@ -54,6 +57,14 @@ file cache, so read the scan times as "not slower", not as a speed-up.
 | path weight 2 | 16/16 | 13/16 | 0.783 | kept |
 | path weight 3 | 16/16 | 15/16 | 0.835 | reverted: one repository, module-level questions |
 
+## Simplify pass (18 Dec 2026, in c0ec6ac)
+Four review agents (reuse, simplification, efficiency, altitude). Applied: term masks folded once,
+one LEFT JOIN instead of two queries, `listed()` returns pairs, a name hashed once in
+`count_references`, no per-column check in `migrate`, a bounded window in `signature()`.
+-6 net lines; 8 of 8 maps byte-identical to 0.24.0 on the live store. Not applied: skipping names
+nested two deep (it changed the ranking), a shared stop-word list with kb/hint.rs (different jobs),
+a `mode` enum (an empty string must still mean "search").
+
 ## Open
-- The eval owner's rerun: tool calls, tokens, recall.
+- The eval owner's second rerun at 2700 tokens: tool calls, tokens, recall.
 - About 15 files fit in 3000 tokens; test functions with long names take room in files that match.
