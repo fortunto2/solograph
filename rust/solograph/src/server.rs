@@ -309,7 +309,9 @@ a decision, finding or handoff for later sessions and other agents.";
 /// Added when a mail index exists.
 const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (Gmail operators work); \
 mail_people: correspondents; mail_graph: a person's contacts, first contact, or the chain between two; \
-mail_inbox: what matters now and a plan for the rest. Read-only: act on the returned message ids with gws.";
+mail_inbox: what matters now and a plan for the rest; \
+mail_attachment: list or fetch an attachment, saved to disk, images shrunk to 1200 px, PDFs as text. \
+Read-only toward the mailbox (fetching an attachment writes only to a local folder): act on the returned message ids with gws.";
 
 /// Added when the people graph exists.
 const PEOPLE_INSTRUCTIONS: &str = "- people_search: the user's people graph (LinkedIn, Telegram, WhatsApp, mail, \
@@ -330,8 +332,14 @@ const METRICS_TOOLS: [&str; 4] = [
     "youtube_fresh",
 ];
 
-/// The mail tools (solomail's four), served together: only where the index exists, only on stdio.
-const MAIL_TOOLS: [&str; 4] = ["mail_search", "mail_people", "mail_graph", "mail_inbox"];
+/// The mail tools (solomail's five), served together: only where the index exists, only on stdio.
+const MAIL_TOOLS: [&str; 5] = [
+    "mail_search",
+    "mail_people",
+    "mail_graph",
+    "mail_inbox",
+    "mail_attachment",
+];
 
 /// Loads with the session instead of behind tool search (Claude Code's `anthropic/alwaysLoad`):
 /// the two that answer "what did we do before", and the brain's entry and write path, which an
@@ -854,6 +862,39 @@ impl Solograph {
     }
 
     #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "List a Gmail message's attachments, or fetch one. Without `index` and `name`: a list (index from 1, filename, mime, size). With one: the original is saved to a local folder (never over a different file) and the result gives its `path`, mime and size. An image comes back as ONE image block, a preview of at most 1200 px, plus the original's path; a PDF as its text (about 4000 chars, the rest in `text_path`) and, for pages with no text layer, paths of page previews. `full: true` returns the original image or the whole PDF text. Needs the Gmail token (`solomail login`); the message id comes from mail_search."
+    )]
+    async fn mail_attachment(
+        &self,
+        Parameters(a): Parameters<solomail::mcp::AttachmentArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            solomail::attach::run(
+                &a.message_id,
+                a.index,
+                a.name.as_deref(),
+                a.account.as_deref(),
+                a.out.as_deref().map(std::path::Path::new),
+                a.full,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_attachment panicked: {e}")));
+        Ok(match out {
+            Ok(o) => CallToolResult::success(solomail::mcp::attachment_blocks(o)),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Error executing tool mail_attachment: {e:#}"
+            ))]),
+        })
+    }
+
+    #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
         description = "What matters in the user's inbox now, and a plan for the rest: important messages (from people the user writes to, threads they answered, important labels), then groups (promotions, social, notifications, old, senders to unsubscribe from) with a suggested action each. Read-only: to act, the user runs `solomail apply <group> --yes`; ask them first."
     )]
@@ -1058,7 +1099,7 @@ mod tests {
     fn every_served_tool_is_annotated() {
         // Everything on: the same list tools/list returns on stdio with a brain and mail.
         let served = Solograph::router(true, true, true, true).list_all();
-        assert_eq!(served.len(), 16, "a new tool: annotate it, then bump this");
+        assert_eq!(served.len(), 17, "a new tool: annotate it, then bump this");
         let gaps = annotation_gaps(&served);
         assert!(gaps.is_empty(), "{gaps:#?}");
     }

@@ -303,7 +303,13 @@ fn mail_search_appears_with_the_index() {
 
     let mut c = Client::start(&env);
     let listed = tools(&mut c);
-    for t in ["mail_search", "mail_people", "mail_graph", "mail_inbox"] {
+    for t in [
+        "mail_search",
+        "mail_people",
+        "mail_graph",
+        "mail_inbox",
+        "mail_attachment",
+    ] {
         assert!(listed.contains(&t.to_string()), "{t} in {listed:?}");
     }
     assert!(list(&c.call("mail_people", json!({"filter": "acme"}))).is_empty());
