@@ -20,7 +20,7 @@ rmcp = { version = "3.8", features = ["server", "macros", "transport-io", "trans
 rusqlite = { version = "0.37", features = ["bundled"] }
 rust-stemmers = "1.2"
 # Gmail index: the mail command and the mail_search tool
-solomail = { git = "https://github.com/fortunto2/solomail", rev = "b2afe128334c97b46c628ad6f97b6022d3f7a098" }
+solomail = { git = "https://github.com/fortunto2/solomail", rev = "1799b16c5b0087463caa4226f486f89266eb9074" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
