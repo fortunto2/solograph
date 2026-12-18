@@ -77,6 +77,9 @@ fn five() -> usize {
 fn twenty() -> usize {
     20
 }
+fn map_budget() -> usize {
+    crate::portfolio::map::DEFAULT_BUDGET
+}
 
 #[derive(Deserialize, JsonSchema)]
 pub struct KbSearchArgs {
@@ -125,6 +128,13 @@ pub struct SymbolSearchArgs {
     /// Number of results (default 20)
     #[serde(default = "twenty", deserialize_with = "lenient::usize")]
     n_results: usize,
+    /// "search" (default): matching definitions. "map": the files of `project` that
+    /// match `query`, each with its signatures, as text
+    #[serde(default, deserialize_with = "lenient::filter")]
+    mode: Option<String>,
+    /// For "map": the most tokens the map may take (default 3000)
+    #[serde(default = "map_budget", deserialize_with = "lenient::usize")]
+    budget: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -283,7 +293,9 @@ we decide\", \"that script\", a name or id from before.
 - session_search: past Claude Code conversations, every prompt and answer (decisions, commands, \
 paths, ids). The session you are in is left out.
 - kb_search: the user's notes and wiki (markdown).
-- symbol_search: where a function or class is defined, across all the user's repositories.
+- symbol_search: where a function or class is defined, across all the user's repositories; with \
+`mode: \"map\"` and a `project`, that repository's files ranked for a question, each with its \
+signatures: one call to find where to look in a repository you do not know.
 - source_search: indexed YouTube talks, Telegram, ProductHunt, TrustMRR.
 - project_info: the user's projects: the list, one project's stack and layers, who uses a package.
 Matching is by words (BM25 over Russian and English stems), not by meaning: use the words the \
@@ -612,12 +624,30 @@ impl Solograph {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Find where something is defined, across every project in the portfolio.\n\nSearches function, class and protocol names by their words: \"montage profile\"\nfinds resolve_montage_profile and MontageProfile. All words rank above some\nwords; an exact name comes first. Returns project, file:line and kind.\nInside one repo, Grep answers more (callers, usages)."
+        description = "Find where something is defined, across every project in the portfolio.\n\nSearches function, class and protocol names by their words: \"montage profile\"\nfinds resolve_montage_profile and MontageProfile. All words rank above some\nwords; an exact name comes first. Returns project, file:line and kind.\nInside one repo, Grep answers more (callers, usages).\n\nmode \"map\": a repo map instead, as text. The files of `project` (its registry name;\nevery project when omitted) ranked by how well their paths and definitions match\n`query` and by how many other files refer to what they define, each with the\n`line: signature` of its top-level definitions and of the methods the query names,\ncut to `budget` tokens (default 3000). Use it first for \"where is X handled\" or\n\"how is Y laid out\" in a repository you have not read: it stands in for the first\nround of Grep and file listing, then Read the lines it points at. An empty query\ngives the most referred-to files. Use plain search when you know the name and want\nits definition, and Grep for callers and usages."
     )]
     async fn symbol_search(
         &self,
         Parameters(a): Parameters<SymbolSearchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        match a.mode.as_deref() {
+            None | Some("search") => {}
+            Some("map") => {
+                let map =
+                    self.with_portfolio(|p| p.repo_map(&a.query, a.project.as_deref(), a.budget));
+                // Text as it is: as a JSON string every line break would cost a token.
+                return Ok(match map {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(e) => failed("symbol_search", e),
+                });
+            }
+            Some(other) => {
+                return Ok(failed(
+                    "symbol_search",
+                    anyhow::anyhow!("mode must be \"search\" or \"map\", got \"{other}\""),
+                ));
+            }
+        }
         let found = self.with_portfolio(|p| {
             p.search_symbols(
                 &a.query,
@@ -1108,6 +1138,10 @@ mod tests {
         let s: SymbolSearchArgs =
             serde_json::from_value(json!({"query": "x", "project": "", "kind": " "})).unwrap();
         assert_eq!((s.project, s.kind, s.n_results), (None, None, 20));
+        assert_eq!((s.mode, s.budget), (None, 3000));
+        let m: SymbolSearchArgs =
+            serde_json::from_value(json!({"query": "", "mode": "map", "budget": "800"})).unwrap();
+        assert_eq!((m.mode.as_deref(), m.budget), (Some("map"), 800));
         let p: ProjectInfoArgs =
             serde_json::from_value(json!({"package": "", "name": null})).unwrap();
         assert_eq!((p.package, p.name), (None, None));

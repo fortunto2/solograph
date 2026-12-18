@@ -126,7 +126,9 @@ pub fn map_text(v: &Value) -> String {
     out.push(
         "Before writing new code: symbol_search finds where a name is already defined \
          across every project, session_search finds the past session that hit the same \
-         problem, kb_search the notes. Inside this repo, Grep is as good."
+         problem, kb_search the notes. Inside this repo, Grep is as good; to find where \
+         to look first, symbol_search with mode \"map\" and this project's name gives \
+         its files ranked for a question, with their signatures."
             .into(),
     );
     out.join("\n")

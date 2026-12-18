@@ -34,6 +34,7 @@ const VALUED: &[(&str, &[&str])] = &[
     ("scope", &["--scope"]),
     ("only", &["--only"]),
     ("days", &["--days"]),
+    ("budget", &["--budget"]),
 ];
 /// Switches. `--deep` and `--incremental` are accepted and ignored: post-commit
 /// hooks installed in client repos still pass them.
@@ -46,6 +47,7 @@ const SWITCHES: &[(&str, &[&str])] = &[
     ("hook", &["--hook"]),
     ("check", &["--check"]),
     ("pages", &["--pages"]),
+    ("map", &["--map"]),
 ];
 
 pub struct Args {
@@ -162,6 +164,18 @@ pub fn run(cmd: &str, raw: &[String]) -> Option<Result<()>> {
 }
 
 fn symbols(a: &Args) -> Result<()> {
+    if a.on("map") {
+        // The text the MCP tool returns in `mode: "map"`; no query: the central files.
+        print!(
+            "{}",
+            portfolio(a)?.repo_map(
+                &a.pos.join(" "),
+                a.val("project"),
+                a.num("budget", crate::portfolio::map::DEFAULT_BUDGET)?,
+            )?
+        );
+        return Ok(());
+    }
     let hits = portfolio(a)?.search_symbols(
         &a.words(0, "query")?,
         a.num("limit", 20)?,

@@ -72,7 +72,18 @@ pub fn summarize(tool: &str, result: &CallToolResult) -> (usize, Vec<String>) {
                 .content
                 .iter()
                 .filter_map(|c| c.as_text())
-                .map(|t| serde_json::from_str(&t.text).unwrap_or(Value::Null))
+                .flat_map(|t| match serde_json::from_str(&t.text) {
+                    Ok(v) => vec![v],
+                    // A repo map is text: its results are the files it lists.
+                    Err(_) if tool == "symbol_search" => crate::portfolio::map::listed(&t.text)
+                        .into_iter()
+                        .map(|id| match id.split_once('/') {
+                            Some((project, file)) => json!({"project": project, "file": file}),
+                            None => Value::Null,
+                        })
+                        .collect(),
+                    Err(_) => vec![Value::Null],
+                })
                 .collect();
             match blocks.as_slice() {
                 // An error object found nothing; a session read found its passages.
@@ -345,6 +356,20 @@ mod tests {
         assert_eq!(
             summarize("symbol_search", &symbols).1,
             ["video/src/main.rs"]
+        );
+        let map = CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            "# map of video: 2 of 9 files, best first\nsrc/main.rs\n  3: fn main()\nsrc/lib.rs\n",
+        )]);
+        assert_eq!(
+            summarize("symbol_search", &map),
+            (
+                2,
+                vec![
+                    "video/src/main.rs".to_string(),
+                    "video/src/lib.rs".to_string()
+                ]
+            ),
+            "a map's results are the files it lists"
         );
         let mut talks = CallToolResult::success(vec![]);
         talks.structured_content = Some(json!({"result": [

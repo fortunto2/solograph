@@ -12,7 +12,7 @@ use crate::deps::scan_deps;
 use crate::fts::{mtime_of, round3};
 use crate::paths::{env_path, home};
 use crate::registry::Project;
-use crate::scanner::{SymbolExtractor, has_symbols, project_files};
+use crate::scanner::{SymbolExtractor, has_symbols, ident_hash, ident_hashes, project_files};
 use crate::text::{match_expression, split_identifier};
 
 const SCHEMA: &str = "
@@ -37,6 +37,44 @@ CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
     words, tokenize='unicode61 remove_diacritics 2'
 );
 ";
+
+/// What a repo map needs beyond the first schema, added to a store of any age:
+/// `files.idents` (hashes of the identifiers a file mentions), a definition's
+/// `depth` and `sig`, and `refs` (how many other files of its project mention the
+/// name). A store from before has none of it, so every file is read again once.
+const MAP_COLUMNS: [(&str, &str, &str); 4] = [
+    ("files", "idents", "BLOB"),
+    ("symbols", "depth", "INTEGER"),
+    ("symbols", "sig", "TEXT"),
+    ("symbols", "refs", "INTEGER"),
+];
+const SCHEMA_VERSION: i64 = 1;
+
+fn migrate(db: &Connection) -> Result<()> {
+    let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if version(db)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    // Immediate, and asked again inside: two processes may open an old store at once.
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    if version(&tx)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    for (table, column, kind) in MAP_COLUMNS {
+        let has: bool = tx.query_row(
+            "SELECT count(*) FROM pragma_table_info(?) WHERE name = ?",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    tx.execute("UPDATE files SET mtime = NULL", [])?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// $SOLOGRAPH_PORTFOLIO_DB, else portfolio.db next to $CODEGRAPH_DB_PATH (~/.solo/).
 pub fn default_db_path() -> PathBuf {
@@ -74,6 +112,50 @@ fn forget_files(db: &Connection, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
+/// Set each definition's `refs`: the files of its project that mention the name,
+/// less the files that define it. Counted from the stored identifier hashes, so a
+/// scan that read one changed file does not read the others again.
+fn count_references(db: &Connection, project: &str) -> Result<()> {
+    let symbols: Vec<(i64, i64, String, Option<i64>)> = db
+        .prepare(
+            "SELECT s.id, s.file_id, s.name, s.refs FROM symbols s JOIN files f ON f.id = s.file_id \
+             WHERE f.project = ?",
+        )?
+        .query_map([project], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    // Per name hash: the files mentioning it, the files defining it.
+    let mut mentions: HashMap<u32, i64> = HashMap::new();
+    let mut defined_in: HashMap<u32, HashSet<i64>> = HashMap::new();
+    for (_, file, name, _) in &symbols {
+        let h = ident_hash(name.as_bytes());
+        mentions.entry(h).or_insert(0);
+        defined_in.entry(h).or_default().insert(*file);
+    }
+    let mut stmt =
+        db.prepare("SELECT idents FROM files WHERE project = ? AND idents IS NOT NULL")?;
+    let mut rows = stmt.query([project])?;
+    while let Some(row) = rows.next()? {
+        let blob = row.get_ref(0)?.as_blob()?;
+        for h in blob.as_chunks::<4>().0 {
+            let h = u32::from_le_bytes(*h);
+            if let Some(n) = mentions.get_mut(&h) {
+                *n += 1;
+            }
+        }
+    }
+    let mut update = db.prepare("UPDATE symbols SET refs = ? WHERE id = ?")?;
+    for (id, _, name, old) in &symbols {
+        let h = ident_hash(name.as_bytes());
+        let refs = (mentions[&h] - defined_in[&h].len() as i64).max(0);
+        if *old != Some(refs) {
+            update.execute(params![refs, id])?;
+        }
+    }
+    Ok(())
+}
+
 fn dir_key(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
     match parts.len() {
@@ -93,6 +175,7 @@ impl Portfolio {
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(SCHEMA)?;
+        migrate(&db)?;
         Ok(Self { db })
     }
 
@@ -178,22 +261,35 @@ impl Portfolio {
             if let Some(&(id, _, _)) = prev {
                 forget_files(&tx, &[id])?;
             }
-            let lines = std::fs::read(&fp)
+            let source = std::fs::read(&fp).ok();
+            let lines = source
+                .as_ref()
                 .map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count() as i64 + 1);
+            // Only code is asked who mentions a name: markup and config would add
+            // a third to the store for references nobody ranks by.
+            let (symbols, idents) = match &source {
+                Some(src) if has_symbols(lang) => (
+                    ex.extract_source(src, lang),
+                    Some(
+                        ident_hashes(src)
+                            .iter()
+                            .flat_map(|h| h.to_le_bytes())
+                            .collect::<Vec<u8>>(),
+                    ),
+                ),
+                _ => (Vec::new(), None),
+            };
             tx.execute(
-                "INSERT INTO files(project, path, lang, lines, mtime, size) VALUES (?, ?, ?, ?, ?, ?)",
-                params![name, rel, lang, lines, mtime, size],
+                "INSERT INTO files(project, path, lang, lines, mtime, size, idents) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![name, rel, lang, lines, mtime, size, idents],
             )?;
             let fid = tx.last_insert_rowid();
-            let symbols = if has_symbols(lang) {
-                ex.extract(&fp, lang)
-            } else {
-                Vec::new()
-            };
             for sym in &symbols {
+                // A nested definition's line is never printed in a map.
+                let sig = (sym.depth <= 1).then_some(&sym.sig);
                 tx.execute(
-                    "INSERT INTO symbols(file_id, name, kind, line) VALUES (?, ?, ?, ?)",
-                    params![fid, sym.name, sym.kind, sym.line],
+                    "INSERT INTO symbols(file_id, name, kind, line, depth, sig) VALUES (?, ?, ?, ?, ?, ?)",
+                    params![fid, sym.name, sym.kind, sym.line, sym.depth, sig],
                 )?;
                 let sid = tx.last_insert_rowid();
                 let words = format!(
@@ -216,6 +312,9 @@ impl Portfolio {
             .collect();
         forget_files(&tx, &gone)?;
         report.removed = gone.len();
+        if report.read > 0 || report.removed > 0 {
+            count_references(&tx, name)?;
+        }
         tx.execute("DELETE FROM packages WHERE project = ?", [name])?;
         for pkg in scan_deps(root) {
             tx.execute(
@@ -406,6 +505,7 @@ impl Portfolio {
 }
 
 mod explain;
+pub mod map;
 pub mod queries;
 
 #[cfg(test)]

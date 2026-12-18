@@ -280,3 +280,107 @@ fn all_words_rank_above_some_words() {
         ["render_frame", "render_page"]
     );
 }
+
+fn refs(pf: &Portfolio, name: &str) -> Option<i64> {
+    pf.db
+        .query_row("SELECT refs FROM symbols WHERE name = ?", [name], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn references_are_counted_per_project_and_follow_an_edit_of_another_file() {
+    let t = tempfile::tempdir().unwrap();
+    let files = [
+        ("src/render.py", "def render_frame(x):\n    return x\n"),
+        (
+            "src/a.py",
+            "from render import render_frame\nrender_frame(1)\n",
+        ),
+        ("src/b.py", "import render\nrender.render_frame(2)\n"),
+        ("notes.yml", "render_frame: mentioned in config, not code\n"),
+    ];
+    let p = project(t.path(), "video", &files);
+    let other = project(t.path(), "other", &[("x.py", "render_frame = 1\n")]);
+    let mut pf = scanned(t.path(), &[p.clone(), other]);
+    assert_eq!(
+        refs(&pf, "render_frame"),
+        Some(2),
+        "two other code files of the same project; not the defining file, the yaml or another project"
+    );
+    // b.py stops mentioning it: render.py is not read again, its count still moves.
+    std::fs::write(t.path().join("video/src/b.py"), "import render\n").unwrap();
+    let r = pf
+        .scan_project("video", Path::new(&p.path), &mut SymbolExtractor::default())
+        .unwrap();
+    assert_eq!((r.read, refs(&pf, "render_frame")), (1, Some(1)));
+}
+
+#[test]
+fn the_map_puts_the_matching_file_first_with_its_signatures() {
+    let t = tempfile::tempdir().unwrap();
+    let pf = scanned(t.path(), &[project(t.path(), "video", &VIDEO)]);
+    let map = pf
+        .repo_map("where is the montage profile", Some("VIDEO"), 3000)
+        .unwrap();
+    assert_eq!(
+        map,
+        "# map of video: 2 of 3 files, 1 match \"where is the montage profile\", best first; each line is `line: signature`\n\
+         src/montage.py\n  1: class MontageProfile:\n  5: def resolve_montage_profile(name):\n\
+         # no query match below: the most referred-to files\n\
+         src/render.py\n  1: def render_frame(x):\n"
+    );
+    assert!(
+        pf.repo_map("", None, 3000)
+            .unwrap()
+            .contains("video: src/render.py\n")
+    );
+    assert_eq!(
+        pf.repo_map("x", Some("nope"), 3000)
+            .unwrap_err()
+            .to_string(),
+        "Project 'nope' not found."
+    );
+}
+
+#[test]
+fn a_store_from_before_maps_gains_its_columns_and_is_read_again() {
+    let t = tempfile::tempdir().unwrap();
+    let p = project(t.path(), "video", &VIDEO);
+    let db = t.path().join("portfolio.db");
+    {
+        let mut pf = scanned(t.path(), std::slice::from_ref(&p));
+        // The store as 0.23 left it: no map columns, version 0.
+        pf.db
+            .execute_batch(
+                "ALTER TABLE files DROP COLUMN idents; ALTER TABLE symbols DROP COLUMN depth; \
+                 ALTER TABLE symbols DROP COLUMN sig; ALTER TABLE symbols DROP COLUMN refs; \
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        let _ = &mut pf;
+    }
+    let mut pf = Portfolio::open(Some(&db)).unwrap();
+    assert!(
+        pf.repo_map("montage", Some("video"), 3000)
+            .unwrap()
+            .contains("  1: class MontageProfile\n"),
+        "before the next scan a map still answers, with `kind name` for a signature"
+    );
+    let r = pf
+        .scan_project("video", Path::new(&p.path), &mut SymbolExtractor::default())
+        .unwrap();
+    assert_eq!((r.read, r.unchanged), (3, 0));
+    assert!(
+        pf.repo_map("montage", Some("video"), 3000)
+            .unwrap()
+            .contains("  1: class MontageProfile:\n")
+    );
+    drop(pf);
+    let mut pf = Portfolio::open(Some(&db)).unwrap();
+    let r = pf
+        .scan_project("video", Path::new(&p.path), &mut SymbolExtractor::default())
+        .unwrap();
+    assert_eq!(r.read, 0, "migrated once, not on every open");
+}

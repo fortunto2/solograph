@@ -269,6 +269,87 @@ pub struct Symbol {
     pub name: String,
     pub kind: &'static str,
     pub line: i64,
+    /// How many other definitions enclose this one, capped at 2: 0 is top-level,
+    /// 1 a method of a top-level class.
+    pub depth: i64,
+    /// The source line the name is on, trimmed: what a repo map prints.
+    pub sig: String,
+}
+
+/// A signature line longer than this is cut: one minified line must not fill a map.
+const SIG_CHARS: usize = 120;
+
+fn signature(source: &[u8], at: usize) -> String {
+    let start = source[..at]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let end = source[at..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(source.len(), |i| at + i);
+    let line = String::from_utf8_lossy(&source[start..end]);
+    let line = line.trim().trim_end_matches('{').trim_end();
+    line.chars().take(SIG_CHARS).collect()
+}
+
+/// For each byte range, how many of the others strictly contain it (capped at 2).
+fn depths(ranges: &[(usize, usize)]) -> Vec<i64> {
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_by_key(|&i| (ranges[i].0, std::cmp::Reverse(ranges[i].1)));
+    let mut out = vec![0; ranges.len()];
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for i in order {
+        let r = ranges[i];
+        while open.last().is_some_and(|o| o.1 <= r.0) {
+            open.pop();
+        }
+        // Two names of one definition (an HCL block's labels) share a range: siblings.
+        let inside = open.iter().filter(|o| **o != r && o.1 >= r.1).count();
+        out[i] = inside.min(2) as i64;
+        open.push(r);
+    }
+    out
+}
+
+/// Files above this size give no identifiers: generated or data, and their blob
+/// would outweigh the rest of the project's.
+const IDENT_MAX_BYTES: usize = 1 << 20;
+
+/// FNV-1a, 32 bits: stable across builds, which std's hasher does not promise.
+pub fn ident_hash(name: &[u8]) -> u32 {
+    name.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// The distinct identifiers a file mentions (`[A-Za-z_][A-Za-z0-9_]*`, three
+/// characters or more), as sorted hashes: what reference counts are made from
+/// without re-reading the file.
+pub fn ident_hashes(source: &[u8]) -> Vec<u32> {
+    if source.len() > IDENT_MAX_BYTES {
+        return Vec::new();
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < source.len() {
+        if !word(source[i]) {
+            i += 1;
+            continue;
+        }
+        let end = source[i..]
+            .iter()
+            .position(|&b| !word(b))
+            .map_or(source.len(), |n| i + n);
+        if end - i >= 3 && !source[i].is_ascii_digit() {
+            out.push(ident_hash(&source[i..end]));
+        }
+        i = end;
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Parsers and compiled queries, built once per scan rather than per file.
@@ -297,19 +378,23 @@ impl SymbolExtractor {
     /// a name first appears, each group in document order — as Python's
     /// `QueryCursor.captures()` dict comes out.
     pub fn extract(&mut self, path: &Path, lang: &'static str) -> Vec<Symbol> {
-        let Ok(source) = std::fs::read(path) else {
-            return Vec::new();
-        };
+        std::fs::read(path).map_or_else(|_| Vec::new(), |source| self.extract_source(&source, lang))
+    }
+
+    /// `extract` on bytes already read: a scan reads each file once.
+    pub fn extract_source(&mut self, source: &[u8], lang: &'static str) -> Vec<Symbol> {
         let Some((parser, query)) = self.entry(lang) else {
             return Vec::new();
         };
-        let Some(tree) = parser.parse(&source, None) else {
+        let Some(tree) = parser.parse(source, None) else {
             return Vec::new();
         };
         let names = query.capture_names();
         let mut groups: Vec<(u32, Vec<(usize, Symbol)>)> = Vec::new();
+        // The node each name belongs to: nesting is read off these ranges.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut cursor = QueryCursor::new();
-        let mut caps = cursor.captures(query, tree.root_node(), source.as_slice());
+        let mut caps = cursor.captures(query, tree.root_node(), source);
         while let Some((m, idx)) = caps.next() {
             let cap = m.captures[*idx];
             let cname = names[cap.index as usize];
@@ -331,15 +416,25 @@ impl SymbolExtractor {
                 name,
                 kind,
                 line: cap.node.start_position().row as i64 + 1,
+                depth: 0,
+                sig: signature(source, cap.node.start_byte()),
             };
+            let def = cap.node.parent().unwrap_or(cap.node);
+            ranges.push((def.start_byte(), def.end_byte()));
+            let at = ranges.len() - 1;
             match groups.iter_mut().find(|(i, _)| *i == cap.index) {
-                Some((_, g)) => g.push((cap.node.start_byte(), sym)),
-                None => groups.push((cap.index, vec![(cap.node.start_byte(), sym)])),
+                Some((_, g)) => g.push((at, sym)),
+                None => groups.push((cap.index, vec![(at, sym)])),
             }
         }
+        let depths = depths(&ranges);
         groups
             .into_iter()
-            .flat_map(|(_, g)| g.into_iter().map(|(_, s)| s))
+            .flat_map(|(_, g)| g)
+            .map(|(at, mut s)| {
+                s.depth = depths[at];
+                s
+            })
             .collect()
     }
 }
@@ -365,6 +460,47 @@ mod tests {
             ("top", "function", 5),
         ];
         assert_eq!(got, want.map(|(n, k, l)| (n.to_string(), k, l)));
+    }
+
+    #[test]
+    fn a_definition_knows_its_depth_and_its_line() {
+        let src = b"class First:\n    def method(self, x):\n        def inner():\n            pass\n\nasync def top(a, b):\n    pass\n";
+        let got: Vec<(String, i64, String)> = SymbolExtractor::default()
+            .extract_source(src, "python")
+            .into_iter()
+            .map(|s| (s.name, s.depth, s.sig))
+            .collect();
+        let want = [
+            ("First", 0, "class First:"),
+            ("method", 1, "def method(self, x):"),
+            ("inner", 2, "def inner():"),
+            ("top", 0, "async def top(a, b):"),
+        ];
+        assert_eq!(got, want.map(|(n, d, s)| (n.to_string(), d, s.to_string())));
+        // A Rust method sits in an impl block, which is not a definition: top-level.
+        let rs = b"struct A;\nimpl A {\n    pub fn go(&self) -> u8 {\n        fn helper() {}\n        1\n    }\n}\n";
+        let got: Vec<(String, i64, String)> = SymbolExtractor::default()
+            .extract_source(rs, "rust")
+            .into_iter()
+            .map(|s| (s.name, s.depth, s.sig))
+            .collect();
+        assert!(
+            got.contains(&("go".into(), 0, "pub fn go(&self) -> u8".into())),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&("helper".into(), 1, "fn helper() {}".into())),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn identifiers_are_hashed_once_each_and_short_ones_left_out() {
+        let h = ident_hashes(b"render_frame(x, fn_2) + render_frame.go; 42abc Ok");
+        let mut want = vec![ident_hash(b"render_frame"), ident_hash(b"fn_2")];
+        want.sort_unstable();
+        assert_eq!(h, want);
+        assert!(ident_hashes(&vec![b'a'; IDENT_MAX_BYTES + 1]).is_empty());
     }
 
     #[test]

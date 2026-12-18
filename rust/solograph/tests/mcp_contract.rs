@@ -193,6 +193,38 @@ fn every_tool_answers() {
         "{names:?}"
     );
 
+    // mode "map": plain text, not JSON: the file, then `line: signature`.
+    let map = c.call(
+        "symbol_search",
+        json!({"query": "montage profile", "mode": "map", "project": "video", "budget": 500}),
+    );
+    assert!(map.get("structuredContent").is_none_or(Value::is_null));
+    assert_eq!(
+        map["content"][0]["text"],
+        "# map of video: 1 of 1 files, 1 match \"montage profile\", best first; each line is `line: signature`\n\
+         montage.py\n  1: class MontageProfile:\n  4: def resolve_montage_profile():\n"
+    );
+    let bad = c.rpc(
+        "tools/call",
+        json!({"name": "symbol_search", "arguments": {"query": "x", "mode": "tree"}}),
+    );
+    assert_eq!(bad["result"]["isError"], true, "{bad}");
+    let described = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "symbol_search")
+        .unwrap();
+    assert!(
+        described["description"]
+            .as_str()
+            .unwrap()
+            .contains("mode \"map\"")
+            && described["inputSchema"]["properties"]["mode"].is_object()
+            && described["inputSchema"]["properties"]["budget"].is_object(),
+        "the tool says when to ask for a map and how: {described}"
+    );
+
     let all = dict(&c.call("project_info", json!({})));
     assert_eq!(all["projects"][0]["name"], "video");
     assert_eq!(all["counts"]["projects"], 1);
