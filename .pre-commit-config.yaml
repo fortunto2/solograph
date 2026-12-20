@@ -34,3 +34,13 @@ repos:
         types: [python]
         pass_filenames: false
         verbose: true
+
+  # The structure sensor: a named place for every file (scripts/entropy.toml, extends the shared base)
+  - repo: local
+    hooks:
+      - id: entropy
+        name: entropy (a named place for every file)
+        entry: python3 scripts/entropy.py --check
+        language: system
+        pass_filenames: false
+        always_run: true

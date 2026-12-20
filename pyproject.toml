@@ -50,6 +50,8 @@ packages = ["src/codegraph_mcp"]
 target-version = "py312"
 src = ["src"]
 line-length = 120
+# solo-factory's structure sensor, kept as the same bytes: not ours to reformat
+extend-exclude = ["scripts/entropy.py"]
 
 [tool.ruff.lint]
 select = [

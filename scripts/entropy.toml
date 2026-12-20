@@ -1,0 +1,34 @@
+# The structure sensor's data (scripts/entropy.py, solo-factory's, kept as the same bytes). First match wins.
+# `who` reads it, `whose` it is: engine (the Rust binary, the Python scrapers), tool, docs.
+extends = "entropy-base.toml"   # the shared base (solo-factory templates/entropy-base.toml); only this repository's own rules below
+
+place = [
+  { glob = ".dockerignore", who = "docker build (Dockerfile.search)", whose = "tool" },
+  { glob = "Dockerfile.search", who = "make docker-search: `solograph http` in a container", whose = "tool" },
+  { glob = "Makefile", who = "a person or an agent: every command (make help)", whose = "tool" },
+  { glob = "pyproject.toml", who = "uv, the solograph-cli package (the scrapers)", whose = "tool" },
+  { glob = "uv.lock", who = "uv", whose = "tool" },
+  { glob = ".github/workflows/release.yml", who = "GitHub Actions: release binaries (README Install)", whose = "tool" },
+
+  { glob = "rust/Cargo.toml", who = "cargo (the workspace)", whose = "tool" },
+  { glob = "rust/Cargo.lock", who = "cargo", whose = "tool" },
+  { glob = "rust/solograph/Cargo.toml", who = "cargo", whose = "tool" },
+  { glob = "rust/solograph/src/**.rs", who = "the binary: MCP server, CLI, HTTP, scan (README Rust core)", whose = "engine" },
+  { glob = "rust/solograph/tests/*.rs", who = "cargo test (make rust-test): the MCP contract, scan, hooks", whose = "engine" },
+  { glob = "src/codegraph_mcp/**.py", who = "solograph-cli: the scrapers that fill the sources index (README Sources)", whose = "engine" },
+  { glob = "tests/*.py", who = "pytest (make test)", whose = "engine" },
+  { glob = "scripts/*", who = "the nightly refresh, the YouTube spool, the ProductHunt pipeline, the repo-map eval (Makefile, README)", whose = "tool" },
+  { glob = "docs/*.md", who = "people running the ProductHunt pipeline", whose = "docs" },
+  # work logs of two features (mail index 0.22, repo map 0.24), committed while they were built
+  { glob = "_work/*.md", who = "the sessions that built those features; nobody after (candidate: fold into README or drop)", whose = "docs" },
+]
+folder = []
+listed = []
+crowded = []
+owned = []
+
+[repo]
+maps = ["CLAUDE.md"]   # a path the map names has to be there
+
+[repo.long]   # modules over the line limit today: debt that may not grow
+"rust/solograph/src/server.rs" = 1197

@@ -15,3 +15,6 @@ build/
 
 # Rust core build output (when CARGO_TARGET_DIR does not move it)
 rust/target/
+
+# Session scratch; the two work logs already tracked there stay until folded into README
+_work/
