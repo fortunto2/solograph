@@ -23,6 +23,7 @@ mod scanner;
 mod secrets;
 mod server;
 mod sessions;
+mod skills;
 mod sources;
 mod stem;
 mod text;

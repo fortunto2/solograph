@@ -14,6 +14,7 @@ place = [
   { glob = "rust/Cargo.lock", who = "cargo", whose = "tool" },
   { glob = "rust/solograph/Cargo.toml", who = "cargo", whose = "tool" },
   { glob = "rust/solograph/src/**.rs", who = "the binary: MCP server, CLI, HTTP, scan (README Rust core)", whose = "engine" },
+  { glob = "rust/solograph/skills/*/SKILL.md", who = "MCP clients: the server's own skills (skills/list), compiled into the binary by src/skills.rs", whose = "engine" },
   { glob = "rust/solograph/tests/*.rs", who = "cargo test (make rust-test): the MCP contract, scan, hooks", whose = "engine" },
   { glob = "src/codegraph_mcp/**.py", who = "solograph-cli: the scrapers that fill the sources index (README Sources)", whose = "engine" },
   { glob = "tests/*.py", who = "pytest (make test)", whose = "engine" },
@@ -31,4 +32,4 @@ owned = []
 maps = ["CLAUDE.md"]   # a path the map names has to be there
 
 [repo.long]   # modules over the line limit today: debt that may not grow
-"rust/solograph/src/server.rs" = 1197
+"rust/solograph/src/server.rs" = 1176

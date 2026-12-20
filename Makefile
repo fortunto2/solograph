@@ -47,7 +47,7 @@ rust-check: ## cargo fmt --check + clippy -D warnings
 # started from one with OS_REASON_CODESIGNING (5 Dec 2026), a plain ad-hoc signature starts.
 # Signed in a staging root, then moved in: the running servers keep their old inode.
 rust-install: ## Install the binary to ~/.solo/bin/solograph
-	$(RUST) install --path rust/solograph --root $(HOME)/.solo/.install --force
+	$(RUST) install --locked --path rust/solograph --root $(HOME)/.solo/.install --force
 	codesign --force --sign - $(HOME)/.solo/.install/bin/solograph
 	mkdir -p $(HOME)/.solo/bin
 	mv -f $(HOME)/.solo/.install/bin/solograph $(HOME)/.solo/bin/solograph

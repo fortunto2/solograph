@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::Result;
 use rmcp::handler::server::{common::Extension, router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerConfig};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -282,47 +282,6 @@ pub struct CaptureArgs {
     #[serde(default, deserialize_with = "lenient::filter")]
     topic: Option<String>,
 }
-
-/// What the client is told at connect. With tool search on (Claude Code's
-/// default) the agent sees only tool names and this text until it loads a tool,
-/// so it says when to reach for each one, search words first.
-const INSTRUCTIONS: &str =
-    "solograph searches this user's own past work, offline. Before answering \
-from scratch, search it when the request leans on something earlier: \"as we did\", \"what did \
-we decide\", \"that script\", a name or id from before.
-- session_search: past Claude Code conversations, every prompt and answer (decisions, commands, \
-paths, ids). The session you are in is left out.
-- kb_search: the user's notes and wiki (markdown).
-- symbol_search: where a function or class is defined, across all the user's repositories; with \
-`mode: \"map\"` and a `project`, that repository's files ranked for a question, each with its \
-signatures: one call to find where to look in a repository you do not know.
-- source_search: indexed YouTube talks, Telegram, ProductHunt, TrustMRR.
-- project_info: the user's projects: the list, one project's stack and layers, who uses a package.
-Matching is by words (BM25 over Russian and English stems), not by meaning: use the words the \
-text itself would contain, and try the other language when nothing comes back.";
-
-/// Added to INSTRUCTIONS when the KB has a brain.
-const BRAIN_INSTRUCTIONS: &str = "This KB is a brain: call brain_start once before work on the user's \
-projects, notes, decisions, tasks or clients (the map of what lives where), and capture to leave \
-a decision, finding or handoff for later sessions and other agents.";
-
-/// Added when a mail index exists.
-const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (Gmail operators work); \
-mail_people: correspondents; mail_graph: a person's contacts, first contact, or the chain between two; \
-mail_inbox: what matters now and a plan for the rest; \
-mail_attachment: list or fetch an attachment, saved to disk, images shrunk to 1200 px, PDFs as text. \
-Read-only toward the mailbox (fetching an attachment writes only to a local folder): act on the returned message ids with gws.";
-
-/// Added when the people graph exists.
-const PEOPLE_INSTRUCTIONS: &str = "- people_search: the user's people graph (LinkedIn, Telegram, WhatsApp, mail, \
-event guests): a person by name, company, place or the event they met at; warm before cold; how to write \
-to them (comms) and their time zone.";
-
-/// Added when the metrics db exists.
-const METRICS_INSTRUCTIONS: &str = "- metrics_digest: what moved in the user's product numbers (site traffic, \
-stores, retention, search console, mail) on the latest day; metrics_query: a metric's series; hypotheses: \
-the analytics-loop's bets with the current value against the baseline; youtube_fresh: fresh videos and \
-whether a short took off. Local, read-only; never sum families (traffic is sampled people-days, store is exact).";
 
 /// The metrics tools, over ~/.solo/metrics/metrics.db: only where it exists, only on stdio.
 const METRICS_TOOLS: [&str; 4] = [
@@ -1023,25 +982,45 @@ impl ServerHandler for Solograph {
         out
     }
 
+    /// Clients without the skills extension still find the skill files here.
+    async fn list_resources(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, ErrorData> {
+        Ok(crate::skills::resources(|t| self.tool_router.has_route(t)))
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        crate::skills::read(|t| self.tool_router.has_route(t), request.uri).map(Into::into)
+    }
+
+    async fn list_skills(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListSkillsResult, ErrorData> {
+        Ok(crate::skills::list(|t| self.tool_router.has_route(t)))
+    }
+
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        _: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::GetSkillResult, ErrorData> {
+        crate::skills::get(|t| self.tool_router.has_route(t), &request.uri)
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(crate::skills::capabilities())
             .with_server_info(Implementation::new("solograph", env!("CARGO_PKG_VERSION")))
-            .with_instructions({
-                let mut text = INSTRUCTIONS.to_string();
-                if self.tool_router.has_route("mail_search") {
-                    text = format!("{text}\n{MAIL_INSTRUCTIONS}");
-                }
-                if self.tool_router.has_route("metrics_digest") {
-                    text = format!("{text}\n{METRICS_INSTRUCTIONS}");
-                }
-                if self.tool_router.has_route("people_search") {
-                    text = format!("{text}\n{PEOPLE_INSTRUCTIONS}");
-                }
-                if crate::brain::detect().is_some() {
-                    text = format!("{text}\n{BRAIN_INSTRUCTIONS}");
-                }
-                text
-            })
+            .with_instructions(crate::skills::instructions(|t| {
+                self.tool_router.has_route(t)
+            }))
     }
 }
 

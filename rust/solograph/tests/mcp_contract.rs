@@ -18,22 +18,7 @@ struct Client {
 
 impl Client {
     fn start(env: &[(&str, String)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_solograph"));
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().expect("binary starts");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut c = Self {
-            child,
-            stdin,
-            stdout,
-            id: 0,
-        };
+        let mut c = Self::spawn(env);
         let init = c.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}));
         assert_eq!(init["result"]["serverInfo"]["name"], "solograph");
         let instructions = init["result"]["instructions"].as_str().unwrap();
@@ -44,6 +29,36 @@ impl Client {
         )
         .unwrap();
         c
+    }
+
+    /// A client on the stateless protocol (2026-07-28): no initialize, every request
+    /// carries its version and capabilities in `_meta`.
+    fn spawn(env: &[(&str, String)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_solograph"));
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("binary starts");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            id: 0,
+        }
+    }
+
+    fn stateless(&mut self, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/skills": {}}},
+            "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+        });
+        self.rpc(method, params)
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Value {
@@ -380,5 +395,78 @@ fn people_search_appears_with_the_graph() {
             json!({"query": "ciso", "source": "telegram"})
         ))
         .is_empty()
+    );
+}
+
+/// The skills extension (SEP-2640) as Claude Code speaks it: discover, list, read, and
+/// every file the host fetches matches the size and digest the listing promised.
+#[test]
+fn skills_are_served_and_match_their_manifest() {
+    use sha2::Digest;
+    let t = tempfile::tempdir().unwrap();
+    let env = fixture(t.path());
+    let mut c = Client::spawn(&env);
+
+    let found = c.stateless("server/discover", json!({}));
+    let caps = &found["result"]["capabilities"];
+    assert!(
+        caps["extensions"]["io.modelcontextprotocol/skills"].is_object()
+            && caps["resources"].is_object(),
+        "{found}"
+    );
+    assert!(
+        found["result"]["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2026-07-28"))
+    );
+
+    let listed = c.stateless("skills/list", json!({}))["result"].clone();
+    assert_eq!(listed["resultType"], "complete");
+    assert!(listed["ttlMs"].is_u64() && listed["cacheScope"].is_string());
+    let skills = listed["skills"].as_array().unwrap();
+    let names: Vec<&str> = skills
+        .iter()
+        .map(|s| s["frontmatter"]["name"].as_str().unwrap())
+        .collect();
+    // No brain, mail, metrics or people index in the fixture: only what its tools teach.
+    assert_eq!(names, ["recall"], "{listed}");
+
+    for s in skills {
+        let uri = s["uri"].as_str().unwrap();
+        let name = s["frontmatter"]["name"].as_str().unwrap();
+        assert_eq!(uri, format!("skill://{name}/SKILL.md"));
+        for f in s["resources"].as_array().unwrap() {
+            let read = c.stateless("resources/read", json!({"uri": f["uri"]}));
+            let text = read["result"]["contents"][0]["text"]
+                .as_str()
+                .expect("text");
+            assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
+            assert_eq!(f["size"], text.len(), "{uri}: size");
+            // Computed here, not by rmcp: the check must not share the code it checks.
+            let hex: String = sha2::Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(f["digest"], format!("sha256:{hex}"), "{uri}: digest");
+            assert!(text.starts_with(&format!("---\nname: {name}\n")));
+        }
+        let got = c.stateless("skills/get", json!({"uri": uri}));
+        assert_eq!(got["result"]["skill"], *s, "get agrees with list");
+    }
+
+    let unknown = c.stateless("skills/get", json!({"uri": "skill://mail/SKILL.md"}));
+    assert_eq!(
+        unknown["error"]["code"], -32602,
+        "a skill not served is unknown: {unknown}"
+    );
+    let unread = c.stateless("resources/read", json!({"uri": "skill://nope/SKILL.md"}));
+    assert_eq!(unread["error"]["code"], -32602);
+
+    // A client without the extension finds the same files as resources.
+    let res = c.stateless("resources/list", json!({}));
+    assert_eq!(
+        res["result"]["resources"][0]["uri"], "skill://recall/SKILL.md",
+        "{res}"
     );
 }

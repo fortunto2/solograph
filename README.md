@@ -143,6 +143,28 @@ Read-only, stdio only, and listed only where the file exists, as mail is.
 
 The metrics db is filled hourly by a collector outside this repo; solograph only reads it.
 
+### Skills: how to use the tools, served by the server (0.25)
+
+The server serves its own skills over the MCP skills extension (SEP-2640, protocol
+2026-07-28): `server/discover` declares `io.modelcontextprotocol/skills`, and
+`skills/list`, `skills/get` and `resources/read` serve one `SKILL.md` per family. The
+files live in `rust/solograph/skills/<name>/SKILL.md` and are compiled into the binary,
+so they travel with it to every client and machine; edit them there, nowhere else.
+
+| Skill | Served when | What it teaches |
+|-------|-------------|-----------------|
+| `recall` | always | which index answers what, lexical search tactics (the text's own words, the other language, drilling into a session) |
+| `brain` | the KB is a brain | `brain_start` once per session; what to `capture`, and how to write it |
+| `mail` | a mail index exists | operators first, threads, chronologies, introductions, attachments, acting through gws |
+| `metrics` | the metrics db exists | digest, then series, then hypotheses; never sum families; freshness |
+| `people` | the people graph exists | finding someone, warm before cold, `comms` and `tz` before writing |
+
+In Claude Code they appear as `/solograph:recall` and so on (Claude Code 2.1.331+,
+interactive sessions; not in `claude -p`). A client without the extension finds the same
+files in `resources/list` at `skill://<name>/SKILL.md`, and the connect instructions say so.
+The tool descriptions and the connect instructions say *when* to reach for a tool; a skill
+says *how* to use it well. Keep each fact in one of the two.
+
 ### How the indexes behave
 
 - **Symbols by their words.** Names are split on camelCase and snake_case (as codebase-memory-mcp's tokenizer does), so a phrase finds every spelling. All words rank above some words; an exact name comes first. Definitions only — functions, classes, protocols — from tree-sitter grammars for Python, Swift, TypeScript, JavaScript, Kotlin, Rust, Go, Java, Ruby, C, C++, PHP, HCL, Bash and SQL.
