@@ -123,7 +123,7 @@ brain:
 | Tool | What it does |
 |------|--------------|
 | `brain_start` | Returns the orient file: the map of what lives where, how to read it, how to write back, today's state. The agent calls it once before work on the user's projects, notes, decisions or tasks |
-| `capture` | Writes one new markdown file (`type: capture`, `kind`: note, decision, finding, handoff or idea) into the capture folder, signed with the client's name. Append-only: a second capture with the same title that day gets `-2`; nothing existing is edited. Up to 20,000 characters; the usage log keeps only the length. Optional `topic` (`id` or `id#n`, a harness registry topic) goes into the frontmatter, and the registry lists the note under that topic |
+| `capture` | Writes one new markdown file (`type: capture`, `kind`: note, decision, finding, handoff or idea) into the capture folder, signed with the client's name. Append-only: a second capture with the same title that day gets `-2`; nothing existing is edited. Secrets are masked before writing, and a session in a private folder is refused. Up to 20,000 characters; the usage log keeps only the length. Optional `topic` (`id` or `id#n`, a harness registry topic) goes into the frontmatter, and the registry lists the note under that topic |
 
 Both are marked `anthropic/alwaysLoad` (0.19), as `session_search` and `kb_search` are: Claude Code loads them with the session instead of behind tool search, because an agent does not go looking for a tool it does not know it has.
 
@@ -147,7 +147,7 @@ solograph mail search "invoice from:acme newer_than:30d"   # = solomail search .
 solograph mail sync                                         # = solomail sync
 ```
 
-The MCP tools `mail_search`, `mail_people`, `mail_graph` and `mail_inbox` (solomail's four, all read-only) are listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. Setup, accounts, tokens and how sync works: solomail's README.
+The MCP tools `mail_search`, `mail_people`, `mail_graph` and `mail_inbox` (solomail's four, all read-only) are listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. `mail_search` adds a `coverage` block when a mailbox was last synced over a day ago or is half imported. Setup, accounts, tokens and how sync works: solomail's README.
 
 ### Metrics and people (0.23.8, 0.23.12)
 
@@ -155,11 +155,11 @@ Read-only, stdio only, and listed only where the file exists, as mail is.
 
 | Tool | Store | What it answers |
 |------|-------|-----------------|
-| `metrics_digest` | `~/.solo/metrics/metrics.db` | What moved in the product numbers on the latest day |
+| `metrics_digest` | `~/.solo/metrics/metrics.db` | What moved in the product numbers on the latest day, and which metrics stopped reporting |
 | `metrics_query` | same | One metric's series |
 | `hypotheses` | same | The analytics loop's bets: change, metric, direction, baseline, deadline, and the metric's value now; `status=due` lists the ones whose verdict can be read |
 | `youtube_fresh` | same | Fresh videos and whether a short took off |
-| `people_search` | `people.db` (`SOLOGRAPH_PEOPLE_DB` overrides) | A person by name, company, place or event; every query word must match; ranked by identities, mail, last contact |
+| `people_search` | `people.db` (`SOLOGRAPH_PEOPLE_DB` overrides) | A person by name, company, place or event; every query word must match (three letters or fewer as a whole word); ranked by identities, mail, last contact |
 
 The metrics db is filled hourly by a collector outside this repo; solograph only reads it.
 
@@ -191,9 +191,9 @@ says *how* to use it well. Keep each fact in one of the two.
 - **Lexical, stemmed.** "графами" finds "граф", "indexing" finds "index". No cross-language matching by itself: a Russian conversation is found by Russian words.
 - **Never stale.** A scan re-reads a file only when its mtime or size changed; a session search re-reads only transcripts that grew, from their last byte offset — live transcripts reach hundreds of MB, and a resync costs ~10 ms.
 - **Sessions are archived.** Claude Code deletes transcripts after 30 days (`cleanupPeriodDays`). The index keeps their text and marks them `transcript: deleted`; live ones come with a `claude --resume` command. Batch runs started from temp directories (`claude -p` in `/tmp`, agent scratchpads) are left out.
-- **Private folders stay private.** A session whose working directory is inside a folder holding `.solograph-private` (or Spotlight's `.metadata_never_index`) is never indexed, and is purged if it was.
+- **Private folders stay private.** A session whose working directory is inside a folder holding `.solograph-private` (or Spotlight's `.metadata_never_index`) is never indexed, and is purged if it was, archived text included; the same goes for a session that only moved through such a folder. The verdict outlives the marker: a folder moved, deleted or not mounted stays private until `solograph sync-sessions --release DIR`.
 - **Scores are BM25** — higher is better, comparable within one answer only.
-- **Secrets never enter an index.** Every text the session and KB indexes store passes through `secrets.rs` first: API keys and tokens (AWS, GitHub, OpenAI, Anthropic, Google, Slack, Stripe, Hugging Face, Telegram bots, JWTs), private key blocks, passwords in connection strings, and `*_TOKEN=` / `*_SECRET=` values, which keep their name and lose the value. The rules are solo-factory's `secret_guard` hook (adapted from ScreenShield), placeholders such as `your-key` or `${VAR}` left alone. Indexes written earlier are cleaned once on open: the session index here held 23 secrets in 18 sessions, now 0. The sources index, written by the Python scrapers, is not covered yet.
+- **Secrets never enter an index.** Every text the session and KB indexes store passes through `secrets.rs` first: API keys and tokens (AWS, GitHub, OpenAI, Anthropic, Google, Slack, Stripe, Hugging Face, Telegram bots, JWTs), private key blocks, passwords in connection strings, and `*_TOKEN=` / `*_SECRET=` values (quoted, `client_secret` and `apiKey` spellings and Bearer headers too), which keep their name and lose the value. The rules are solo-factory's `secret_guard` hook (adapted from ScreenShield), placeholders such as `your-key` or `${VAR}` left alone. Indexes written earlier are cleaned once on open: the session index here held 23 secrets in 18 sessions, now 0. The sources index, written by the Python scrapers, is not covered yet.
 - **Every call is logged, for the next change.** One JSON line per MCP tool call (arguments, result count, first three ids, size, milliseconds, the client's name and Claude Code's session id) and per prompt-hook run (session, pages pointed at, never the prompt), in `usage/` next to the portfolio store, so a second profile's queries stay in its own store. `solograph usage` reads it back, below. Nothing is written from a process started in a folder marked `.solograph-private`, and the CLI is not logged, so evals and scripts do not drown it.
 
 ### Is it useful? Five numbers
@@ -331,7 +331,7 @@ One FTS index at `$SOURCES_ROOT/search.db`, documents keyed `<source>/<id>`, plu
 - **ProductHunt / TrustMRR** — scrapers into the same index; upvotes nudge ranking by at most 15%.
 - **Telegram** — `scripts/index_telegram.py` in the consuming repo.
 
-`solograph http` serves the sources index over HTTP (`GET /search?q=...&source=...&n=5`, `/sources`, `/health`, port `SOLOGRAPH_SEARCH_PORT`, default 8002) for the SearXNG engine `sources_local`; `Dockerfile.search` builds it into an image (`make docker-search`). Same endpoints and JSON as the Python `solograph-search` it replaced.
+`solograph http` serves the sources index over HTTP (`GET /search?q=...&source=...&n=5`, `/sources`, `/health`, port `SOLOGRAPH_SEARCH_PORT`, default 8002) on this machine only: it has no authentication, so `SOLOGRAPH_SEARCH_HOST=0.0.0.0`, needed when a container calls a server on the host, is your choice to make. It is there for the SearXNG engine `sources_local`; `Dockerfile.search` builds it into an image (`make docker-search`). Same endpoints and JSON as the Python `solograph-search` it replaced.
 
 ## Rust core
 

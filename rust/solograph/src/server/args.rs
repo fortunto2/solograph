@@ -124,7 +124,8 @@ pub struct ProjectInfoArgs {
     /// One project: its registry entry, stack, languages, layers, dependencies
     #[serde(default, deserialize_with = "lenient::filter")]
     pub(super) name: Option<String>,
-    /// A package name or part of one: every project that uses it (e.g. "supabase")
+    /// A package name or part of one: every project that uses it (e.g. "supabase"),
+    /// from the manifests git tracks at any depth
     #[serde(default, deserialize_with = "lenient::filter")]
     pub(super) package: Option<String>,
 }
