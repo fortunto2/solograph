@@ -51,6 +51,13 @@ def parse_chapters(description: str) -> list[dict]:
     return chapters
 
 
+def _boundaries(chapters, duration):
+    ordered = sorted((ch for ch in chapters if 0 <= ch["start_seconds"] < duration), key=lambda ch: ch["start_seconds"])
+    if not ordered or ordered[0]["start_seconds"] > 0:
+        ordered.insert(0, {"start_seconds": 0, "title": "", "start_time": "0:00"})
+    return ordered
+
+
 def chunk_transcript_by_chapters(
     transcript: str,
     chapters: list[dict],
@@ -68,6 +75,7 @@ def chunk_transcript_by_chapters(
         return []
 
     splitter = get_text_splitter(capacity)
+    chapters = _boundaries(chapters, duration_seconds)
     total_chars = len(transcript)
     cap = capacity or CHUNK_CAPACITY
     max_cap = cap[1]
@@ -139,14 +147,10 @@ def chunk_segments_by_chapters(
 
     # Build chapter boundaries as [(start_sec, end_sec, title, start_time)]
     ch_bounds = []
-    if chapters:
-        for i, ch in enumerate(chapters):
-            ch_start = ch["start_seconds"]
-            ch_end = chapters[i + 1]["start_seconds"] if i + 1 < len(chapters) else (duration_seconds or 99999)
-            ch_bounds.append((ch_start, ch_end, ch["title"], ch.get("start_time", "")))
-    else:
-        # No chapters — single group
-        ch_bounds.append((0, duration_seconds or 99999, "", "0:00"))
+    chapters = _boundaries(chapters, duration_seconds or float("inf"))
+    for i, ch in enumerate(chapters):
+        end = chapters[i + 1]["start_seconds"] if i + 1 < len(chapters) else float("inf")
+        ch_bounds.append((ch["start_seconds"], end, ch["title"], ch.get("start_time", "")))
 
     # Group segments into chapters by their real timestamps
     chapter_groups = []

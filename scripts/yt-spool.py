@@ -79,7 +79,7 @@ def snippets_to_vtt(snippets: list[dict]) -> str:
 
 def ytdlp(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
     proc = subprocess.run(["yt-dlp", "--no-warnings", *args], capture_output=True, text=True, timeout=timeout)
-    if "HTTP Error 429" in (proc.stderr or "") or "Sign in to confirm you" in (proc.stderr or ""):
+    if "HTTP Error 429" in (proc.stderr or "") or "not a bot" in (proc.stderr or ""):
         raise Blocked(proc.stderr.strip().splitlines()[-1][:200])
     return proc
 

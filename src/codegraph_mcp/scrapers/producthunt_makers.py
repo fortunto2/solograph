@@ -16,11 +16,11 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 from pathlib import Path
 
 from ..models import MakerProfile
+from ..sources import read_jsonl
 
 # JS snippet to extract user data from Apollo Client cache.
 # PH uses Next.js + Apollo, so all structured data is in window.__APOLLO_CLIENT__.
@@ -104,15 +104,7 @@ def extract_makers_from_posts(jsonl_path: str) -> list[str]:
         return []
 
     usernames: set[str] = set()
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
+    for item in read_jsonl(path):
         makers = item.get("makers", [])
         if isinstance(makers, list):
             for m in makers:
@@ -191,16 +183,12 @@ async def _run_scraper_async(
     if resume_path:
         rp = Path(resume_path)
         if rp.exists():
-            for line in rp.read_text().splitlines():
-                line = line.strip()
-                if not line:
-                    continue
+            for data in read_jsonl(rp):
                 try:
-                    data = json.loads(line)
-                    done_usernames.add(data.get("username", ""))
                     profiles.append(MakerProfile(**data))
-                except (json.JSONDecodeError, Exception):
-                    pass
+                    done_usernames.add(data.get("username", ""))
+                except ValueError:
+                    continue
             if profiles:
                 print(f"  Resumed: {len(profiles)} profiles from {resume_path}", file=sys.stderr)
 

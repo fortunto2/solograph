@@ -70,9 +70,13 @@ solograph-cli scrape-ph-browser \
 - product_status (featured/created), daily_rank, weekly_rank
 - comments_count, reviews_count, reviews_rating
 
+## Merge before scraping profiles
+
+Run `scripts/ph-pipeline.sh merge` to combine `raw/ph_2026_browser.jsonl`, enriched products and API records into `final/ph_2026_merged.jsonl`. Browser observations take priority for matching slugs. For manual browser runs, use `--resume` to continue or `--overwrite` to replace existing output.
+
 ## Step 2: Scrape Profiles
 
-Extract unique usernames from enriched products, scrape `/@username` pages.
+Extract unique usernames from merged products, scrape `/@username` pages.
 
 ```bash
 # Run profile scraper
@@ -140,7 +144,7 @@ solograph-cli ph-makers-csv \
 scripts/ph-pipeline.sh all
 ```
 
-Runs: discover -> enrich -> profiles -> csv (with resume at each step).
+Runs: discover -> enrich -> merge -> profiles -> csv. Discovery, enrichment and profiles support resume.
 
 ## Role Detection Logic
 
@@ -170,6 +174,8 @@ scp google:~/.solo/sources/ph_2026_all.jsonl ~/.solo/sources/ph_2026_all_server.
 
 # 2. Re-enrich with new data
 scripts/ph-pipeline.sh enrich
+
+scripts/ph-pipeline.sh merge
 
 # 3. Update profiles (only new usernames)
 scripts/ph-pipeline.sh profiles

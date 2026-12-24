@@ -11,6 +11,7 @@ Usage:
 """
 
 import hashlib
+from datetime import date
 
 from rich.console import Console
 from rich.progress import Progress
@@ -49,7 +50,7 @@ class TrustMRRIndexer:
                 )
 
         # Full site ~4000 startups at 1.5s/req = ~100min → need large timeout
-        timeout = 7200 if not limit else 600
+        timeout = 7200 if not limit else max(600, 120 + 2 * limit)
         items = run_spider(TrustMRRSpider, timeout=timeout, categories=categories, limit=limit, skip_slugs=skip_slugs)
 
         console.print(f"Scraped [green]{len(items)}[/green] startups")
@@ -102,18 +103,19 @@ class TrustMRRIndexer:
     @staticmethod
     def _get_existing_slugs() -> list[str]:
         """Query the sources index for already-indexed TrustMRR slugs."""
-        try:
-            idx = SourceIndex()
-            urls = idx.get_all_urls(SOURCE_NAME)
-            slugs = []
-            for url in urls:
-                # https://trustmrr.com/startup/{slug}
-                parts = url.rstrip("/").split("/")
-                if len(parts) >= 2 and parts[-2] == "startup":
-                    slugs.append(parts[-1])
-            return slugs
-        except Exception:
-            return []
+        # Undated legacy rows sort first. Never retry the entire catalog on a read error.
+        remaining = 10
+        today = date.today().isoformat()
+        slugs = []
+        for url, created in SourceIndex().urls_by_date(SOURCE_NAME):
+            parts = (url or "").rstrip("/").split("/")
+            if len(parts) < 2 or parts[-2] != "startup":
+                continue
+            if remaining and created < today:
+                remaining -= 1
+                continue
+            slugs.append(parts[-1])
+        return slugs
 
     @staticmethod
     def _to_source_doc(item: dict) -> SourceDoc | None:
@@ -126,7 +128,8 @@ class TrustMRRIndexer:
         doc_id = hashlib.md5(f"trustmrr:{slug}".encode()).hexdigest()
 
         # Rich text for full-text search
-        parts = [name]
+        scraped = date.today().isoformat()
+        parts = [name, f"as of {scraped}"]
         if item.get("description"):
             parts.append(item["description"])
         if item.get("revenue_30d"):
@@ -140,7 +143,7 @@ class TrustMRRIndexer:
         embed_text = ". ".join(parts)
 
         # Build content preview
-        content_parts = []
+        content_parts = [f"as of {scraped}"]
         if item.get("revenue_30d"):
             content_parts.append(f"Revenue: {item['revenue_30d']}/30d")
         if item.get("tech_stack"):
@@ -149,7 +152,9 @@ class TrustMRRIndexer:
             content_parts.append(f"Founder: @{item['founder_x']}")
         if item.get("country"):
             content_parts.append(f"Country: {item['country']}")
-        content = " | ".join(content_parts) if content_parts else item.get("description", "")[:500]
+        if len(content_parts) == 1:
+            content_parts.append(item.get("description", "")[:500])
+        content = " | ".join(content_parts)
 
         # Tags
         tags = ["trustmrr"]
@@ -166,7 +171,7 @@ class TrustMRRIndexer:
             title=f"{name} — {item.get('revenue_30d', 'N/A')}/mo",
             content=content,
             url=item.get("url", f"https://trustmrr.com/startup/{slug}"),
-            created="",
+            created=scraped,
             tags=",".join(tags),
             embed_text=embed_text[:3000],
         )

@@ -75,3 +75,29 @@ def test_a_429_on_the_metadata_call_is_rate_limited_too(monkeypatch, tmp_path):
     monkeypatch.setattr(youtube, "VTT_DIR", tmp_path)
     monkeypatch.setattr(subprocess, "run", run)
     assert youtube.fetch_video_metadata("abcdefghijk")["rate_limited"] is True
+
+
+def test_bot_check_stops_listing_and_metadata(monkeypatch, tmp_path):
+    import pytest
+
+    from codegraph_mcp import sources
+
+    calls = []
+
+    def refuse(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", "Sign in to confirm you're not a bot")
+
+    monkeypatch.setattr(sources, "SourceIndex", lambda: None)
+    monkeypatch.setattr(youtube, "VTT_DIR", tmp_path)
+    monkeypatch.setattr(youtube, "check_ytdlp", lambda: True)
+    monkeypatch.setattr(youtube, "check_searxng", lambda _: False)
+    monkeypatch.setattr(subprocess, "run", refuse)
+    indexer = youtube.YouTubeIndexer()
+    for method, inputs in [(indexer.run, ["a", "b"]), (indexer.index_url, ["https://youtu.be/abcdefghijk"] * 2)]:
+        calls.clear()
+        with pytest.raises(SystemExit) as exc:
+            method(inputs, dry_run=True)
+        assert exc.value.code and len(calls) == 1
+    assert "-j" in calls[0]
+    assert not youtube.is_refusal("Sign in to confirm your age")

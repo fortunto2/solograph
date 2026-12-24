@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ProductHunt Lead Pipeline — discover, enrich, profiles, csv
+# ProductHunt Lead Pipeline — discover, enrich, merge, profiles, csv
 set -euo pipefail
 
 CLI="uv run solograph-cli"
@@ -36,8 +36,8 @@ Commands:
   enrich      Enrich API products with browser data
   profiles    Scrape maker/commenter profiles (LinkedIn, streak, points)
   csv         Generate filtered CSVs from enriched data
-  merge       Merge enriched + API data into final file
-  all         Run full pipeline: discover -> enrich -> profiles -> csv
+  merge       Merge discovered + enriched + API data into final file
+  all         Run full pipeline: discover -> enrich -> merge -> profiles -> csv
   status      Show data file stats
 
 Options:
@@ -143,8 +143,8 @@ do_profiles() {
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
     cd "${SCRIPT_DIR}"
     uv run python3 - "${source}" "${profiles}" "${CONCURRENCY}" "${DELAY}" "${LIMIT}" <<'PYEOF'
-import sys, json
-from pathlib import Path
+import sys
+from codegraph_mcp.sources import read_jsonl
 
 source_path = sys.argv[1]
 profiles_path = sys.argv[2]
@@ -154,18 +154,11 @@ limit = int(sys.argv[5]) if sys.argv[5] else 0
 
 # Collect unique usernames from products
 usernames = set()
-for line in Path(source_path).read_text().splitlines():
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        item = json.loads(line)
-        for m in item.get("makers", []):
-            u = m.get("username", "")
-            if u and "[REDACTED]" not in u:
-                usernames.add(u)
-    except json.JSONDecodeError:
-        pass
+for item in read_jsonl(source_path):
+    for m in item.get("makers", []):
+        u = m.get("username", "")
+        if u and "[REDACTED]" not in u:
+            usernames.add(u)
 
 print(f"Found {len(usernames)} unique usernames")
 usernames_list = sorted(usernames)
@@ -183,9 +176,11 @@ PYEOF
 
 do_merge() {
     echo "=== Merge: Combine enriched + API data ==="
-    python3 - "${PH}" "${YEAR}" <<'PYEOF'
+    uv run python3 - "${PH}" "${YEAR}" <<'PYEOF'
 import json, sys
 from pathlib import Path
+from codegraph_mcp.sources import read_jsonl
+from codegraph_mcp.scrapers.producthunt_browser import is_enriched
 
 ph = Path(sys.argv[1])
 year = sys.argv[2]
@@ -194,20 +189,15 @@ def load_jsonl(filepath):
     items = {}
     if not filepath.exists():
         return items
-    for line in filepath.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-            slug = item.get("slug", "")
-            if slug:
+    for item in read_jsonl(filepath):
+        if slug := item.get("slug"):
+            if slug not in items or is_enriched(item):
                 items[slug] = item
-        except json.JSONDecodeError:
-            pass
     return items
 
 # Load all enriched files (v2 has priority — has roles)
 enriched_files = sorted(ph.glob(f"enriched/ph_{year}_enriched*.jsonl"), reverse=True)
+enriched_files.extend(ph.glob(f"raw/ph_{year}_browser.jsonl"))
 api_files = sorted(ph.glob(f"raw/ph_{year}_all*.jsonl"), reverse=True)
 
 all_enriched = {}
@@ -215,7 +205,7 @@ for f in enriched_files:
     data = load_jsonl(f)
     print(f"  Enriched: {f.name} → {len(data)} products")
     for slug, item in data.items():
-        if slug not in all_enriched:
+        if slug not in all_enriched or (is_enriched(item) and not is_enriched(all_enriched[slug])):
             all_enriched[slug] = item
 
 all_api = {}
@@ -248,9 +238,13 @@ for slug, item in all_enriched.items():
         sv_up = all_api[slug].get("upvotes", 0) or 0
         if (sv_up) > (item.get("upvotes", 0) or 0):
             item["upvotes"] = sv_up
-    item["_source"] = "browser"
+    if is_enriched(item):
+        item["_source"] = "browser"
+        from_browser += 1
+    else:
+        item["_source"] = "api_only"
+        from_api += 1
     merged[slug] = item
-    from_browser += 1
 
 # Priority 2: API-only products
 for slug, item in all_api.items():
@@ -357,8 +351,8 @@ case "${CMD}" in
     all)
         do_discover
         do_enrich
-        do_profiles
         do_merge
+        do_profiles
         do_csv
         echo ""
         echo "=== Pipeline complete ==="

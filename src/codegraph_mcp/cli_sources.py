@@ -10,6 +10,7 @@ from pathlib import Path
 import click
 
 from .cli import cli, console
+from .sources import read_jsonl
 
 
 @cli.command("index-youtube")
@@ -24,7 +25,8 @@ from .cli import cli, console
     help="Import pre-processed data file",
 )
 @click.option("--dry-run", is_flag=True, help="Parse only, don't insert into DB")
-def index_youtube_cmd(channels, channels_file, limit, url, import_path, dry_run):
+@click.option("--force", is_flag=True, help="Re-chunk already indexed videos")
+def index_youtube_cmd(channels, channels_file, limit, url, import_path, dry_run, force):
     """Index YouTube transcripts into the sources index."""
     from .indexers.youtube import YouTubeIndexer
 
@@ -39,11 +41,12 @@ def index_youtube_cmd(channels, channels_file, limit, url, import_path, dry_run)
     if import_path:
         indexer.import_file(import_path, dry_run=dry_run)
     elif url:
-        indexer.index_url(list(url), dry_run=dry_run)
+        indexer.index_url(list(url), dry_run=dry_run, force=force)
     else:
         indexer.run(
             channels=list(channels) if channels else None,
             limit=limit,
+            force=force,
             dry_run=dry_run,
         )
 
@@ -120,17 +123,7 @@ def import_producthunt_cmd(jsonl_path, dry_run):
       solograph-cli import-producthunt ~/.solo/sources/producthunt_scrape.jsonl
       solograph-cli import-producthunt dump.jsonl --dry-run
     """
-    import json
-
-    items = []
-    with open(jsonl_path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                try:
-                    items.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
+    items = read_jsonl(jsonl_path)
 
     click.echo(f"Loaded {len(items)} products from {jsonl_path}")
 
@@ -240,20 +233,21 @@ def index_producthunt_makers_cmd(source, limit, delay, resume, dry_run):
 @click.option("--from-date", default=None, help="Start date YYYY-MM-DD (discover mode)")
 @click.option("--to-date", default=None, help="End date YYYY-MM-DD (discover mode, default: today)")
 @click.option("--limit", "-n", type=int, default=None, help="Max products to scrape")
+@click.option("--overwrite", is_flag=True, help="Replace an existing output file")
 @click.option("--resume", is_flag=True, help="Skip already-enriched slugs (check output file)")
 @click.option(
     "--output",
     "-o",
     type=click.Path(),
     default=None,
-    help="Output JSONL path (default: ~/.solo/sources/ph_2026_enriched.jsonl)",
+    help="Output JSONL path (default: ph_2026_browser.jsonl for discover, ph_2026_enriched.jsonl for enrich)",
 )
 @click.option("--dry-run", is_flag=True, help="Scrape a few items and print, don't save")
 @click.option("--delay", type=float, default=2.0, help="Seconds between requests (default: 2)")
 @click.option("--concurrency", "-j", type=int, default=1, help="Parallel browser tabs (default: 1, try 3-5)")
 @click.option("--index", is_flag=True, help="Also import enriched items into the sources index")
 def scrape_ph_browser_cmd(
-    mode, source, year, from_date, to_date, limit, resume, output, dry_run, delay, concurrency, index
+    mode, source, year, from_date, to_date, limit, resume, overwrite, output, dry_run, delay, concurrency, index
 ):
     """Scrape ProductHunt product pages via HTTP (SSR HTML) to get non-redacted maker data.
 
@@ -271,13 +265,13 @@ def scrape_ph_browser_cmd(
       solograph-cli scrape-ph-browser --mode discover --from-date 2026-01-10 --dry-run
       solograph-cli scrape-ph-browser --mode discover --from-date 2026-01-10 --limit 500
     """
-    import json as json_mod
-
     from .indexers.producthunt import ProductHuntIndexer
-    from .scrapers.producthunt_browser import run_ph_browser_scraper
+    from .scrapers.producthunt_browser import is_enriched, run_ph_browser_scraper
 
-    default_output = str(Path.home() / ".solo" / "sources" / "ph_2026_enriched.jsonl")
-    output_path = output or default_output
+    suffix = "browser" if mode == "discover" else "enriched"
+    output_path = output or str(Path.home() / ".solo" / "sources" / f"ph_{year}_{suffix}.jsonl")
+    if Path(output_path).exists() and not (resume or overwrite or dry_run):
+        raise click.ClickException(f"{output_path} exists. Use --resume or --overwrite.")
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
     # Load existing items for enrich mode
@@ -293,30 +287,14 @@ def scrape_ph_browser_cmd(
                 console.print("[red]Enrich mode requires --source JSONL file[/red]")
                 raise SystemExit(1)
 
-        for line in Path(source).read_text().splitlines():
-            line = line.strip()
-            if line:
-                try:
-                    original_items.append(json_mod.loads(line))
-                except json_mod.JSONDecodeError:
-                    pass
-
+        original_items = read_jsonl(source)
         slugs = [item.get("slug", "") for item in original_items if item.get("slug")]
         console.print(f"Loaded [green]{len(original_items)}[/green] products from {source}")
 
     # Resume: skip slugs already in output file
     skip_slugs: list[str] = []
     if resume and Path(output_path).exists():
-        for line in Path(output_path).read_text().splitlines():
-            line = line.strip()
-            if line:
-                try:
-                    item = json_mod.loads(line)
-                    s = item.get("slug", "")
-                    if s and item.get("_source") == "browser":
-                        skip_slugs.append(s)
-                except json_mod.JSONDecodeError:
-                    pass
+        skip_slugs = [item["slug"] for item in read_jsonl(output_path) if item.get("slug") and is_enriched(item)]
         if skip_slugs:
             console.print(f"Resuming: skipping [yellow]{len(skip_slugs)}[/yellow] already-enriched slugs")
 
@@ -324,7 +302,7 @@ def scrape_ph_browser_cmd(
     scraper_kwargs: dict = {
         "limit": limit,
         "skip_slugs": skip_slugs,
-        "resume_path": output_path if resume else None,
+        "resume_path": output_path if resume and not dry_run else None,
         "delay": delay,
         "concurrency": concurrency,
     }
@@ -362,6 +340,12 @@ def scrape_ph_browser_cmd(
 
     if mode == "enrich" and original_items:
         merged = indexer.enrich_items(original_items, browser_items)
+        scraped = {item["slug"]: item for item in browser_items}
+        for item in merged:
+            if match := scraped.get(item.get("slug")):
+                item["_source"] = "browser"
+                if match.get("gone"):
+                    item["gone"] = True
     else:
         merged = browser_items
 
@@ -433,7 +417,6 @@ def ph_makers_csv_cmd(
       solograph-cli ph-makers-csv --min-upvotes 10 --max-upvotes 500 -o makers.csv
     """
     import csv
-    import json as json_mod
 
     default_products = str(Path.home() / ".solo" / "sources" / "ph_2026_enriched.jsonl")
     default_profiles = str(Path.home() / ".solo" / "sources" / "ph_2026_profiles.jsonl")
@@ -451,14 +434,7 @@ def ph_makers_csv_cmd(
     user_upvotes: dict[str, int] = {}  # username → max upvotes of their products
     user_featured: dict[str, int] = {}  # username → count of featured products
 
-    for line in Path(products_path).read_text().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = json_mod.loads(line)
-        except json_mod.JSONDecodeError:
-            continue
+    for item in read_jsonl(products_path):
         product_name = item.get("name", item.get("slug", "?"))
         slug = item.get("slug", "")
         product_url = f"https://www.producthunt.com/posts/{slug}" if slug else ""
@@ -493,17 +469,7 @@ def ph_makers_csv_cmd(
     # Step 2: Load profiles
     profile_map: dict[str, dict] = {}
     if Path(profiles_path).exists():
-        for line in Path(profiles_path).read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                prof = json_mod.loads(line)
-                username = prof.get("username", "")
-                if username:
-                    profile_map[username] = prof
-            except json_mod.JSONDecodeError:
-                pass
+        profile_map = {p["username"]: p for p in read_jsonl(profiles_path) if p.get("username")}
         console.print(f"Profiles: [green]{len(profile_map)}[/green] loaded from {profiles_path}")
     else:
         console.print(f"[yellow]No profiles file: {profiles_path}[/yellow]")

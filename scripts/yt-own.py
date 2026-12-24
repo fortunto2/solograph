@@ -36,6 +36,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 VTT_DIR = Path.home() / ".solo" / "sources" / "youtube" / "vtt"
@@ -117,11 +118,13 @@ def public_uploads(yt) -> tuple[str, list[dict]]:
     return handle, videos
 
 
-def export(yt, handle: str, video: dict, out: Path) -> bool:
+def export(yt, handle: str, video: dict, out: Path, st: dict) -> bool:
+    st["budget"] -= 50
     track = pick_track(yt.captions().list(part="snippet", videoId=video["id"]).execute()["items"])
     if not track:
         print(f"  {video['id']}  no caption track")
         return False
+    st["budget"] -= 200
     body = yt.captions().download(id=track["id"], tfmt="vtt").execute()
     vtt = body.decode("utf-8", "replace") if isinstance(body, bytes) else body
     # .vtt last, as the spool does: a .vtt means its .info.json is already there.
@@ -162,6 +165,8 @@ def with_retries(fn):
 
 def channel(token: Path, known: set[str], st: dict, out: Path) -> list[str]:
     """Export one channel's new uploads within st['budget']; return the ids ready to index."""
+    from googleapiclient.errors import HttpError
+
     yt = client(token)
     handle, videos = public_uploads(yt)
     new = [v["id"] for v in videos if v["id"] not in known]
@@ -170,8 +175,24 @@ def channel(token: Path, known: set[str], st: dict, out: Path) -> list[str]:
     for v in todo:
         if st["budget"] < UNITS_PER_VIDEO:
             break
-        st["budget"] -= UNITS_PER_VIDEO  # spent even if the call fails: quota counts the request
-        st["written"] += export(yt, handle, v, out)
+        missing = out / f"{v['id']}.captionless"
+        if missing.exists() and date.fromisoformat(missing.read_text()) > date.today() - timedelta(days=7):
+            continue
+        try:
+            if export(yt, handle, v, out, st):
+                st["written"] += 1
+                missing.unlink(missing_ok=True)
+            else:
+                missing.write_text(date.today().isoformat())
+        except HttpError as exc:
+            if (
+                exc.resp.status not in (403, 404)
+                or "quotaExceeded" in str(exc)
+                or b"quotaExceeded" in (exc.content or b"")
+            ):
+                raise
+            st["failed"] = True
+            print(f"  {v['id']}  {exc}", file=sys.stderr)
     # A pair cached by an earlier run that stopped before indexing is indexed now.
     return [i for i in new if (out / f"{i}.vtt").exists() and (out / f"{i}.info.json").exists()]
 
@@ -204,7 +225,7 @@ def main() -> int:
     if pending and not a.no_index:
         args = [x for vid in pending for x in ("-u", f"https://www.youtube.com/watch?v={vid}")]
         subprocess.run(["solograph-cli", "index-youtube", *args], check=True)
-    return 0
+    return int(st.get("failed", False))
 
 
 if __name__ == "__main__":

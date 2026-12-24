@@ -159,3 +159,174 @@ def test_list_then_delete(tmp_path, read):
     assert idx.delete_source("telegram") is True
     assert read("sources", "search", "alpha") == []
     assert [s["source"] for s in read("sources", "list")] == ["youtube"]
+
+
+def test_browser_protects_output(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from codegraph_mcp.cli_sources import scrape_ph_browser_cmd
+    from codegraph_mcp.scrapers import producthunt_browser as browser
+
+    output = tmp_path / "products.jsonl"
+    output.write_text('{"slug":"a"}\n')
+    calls = []
+    monkeypatch.setattr(browser, "run_ph_browser_scraper", lambda **kw: calls.append(kw) or [{"slug": "b"}])
+    result = CliRunner().invoke(scrape_ph_browser_cmd, ["--mode", "discover", "-o", str(output)])
+    assert output.read_text() == '{"slug":"a"}\n'
+    assert result.exit_code and not calls
+
+
+def test_resume_enriches_next_slug(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from click.testing import CliRunner
+
+    from codegraph_mcp.cli_sources import scrape_ph_browser_cmd
+    from codegraph_mcp.scrapers import producthunt_browser as browser
+
+    manager = AsyncMock()
+    monkeypatch.setitem(sys.modules, "playwright.async_api", SimpleNamespace(async_playwright=lambda: manager))
+    monkeypatch.setattr(browser, "_wait_for_cf", AsyncMock(return_value=True))
+    seen = []
+
+    async def scrape(page, slug):
+        seen.append(slug)
+        return {"slug": slug, "name": slug}
+
+    monkeypatch.setattr(browser, "_scrape_product", scrape)
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.write_text('{"slug":"a"}\n{"slug":"b"}\n{"slug":"c"}\n')
+    for _ in range(2):
+        result = CliRunner().invoke(
+            scrape_ph_browser_cmd, ["--mode", "enrich", "-s", str(source), "-o", str(output), "--resume", "-n", "1"]
+        )
+        assert result.exit_code == 0, result.exception
+    assert seen == ["a", "b"]
+    assert output.read_text().count('"browser"') == 2
+
+
+def test_merge_includes_discovery(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    raw = tmp_path / "ph/raw"
+    raw.mkdir(parents=True)
+    (raw / "ph_2026_browser.jsonl").write_text('{"slug":"only","_source":"browser"}\n')
+    monkeypatch.setenv("SOLO_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    stub = tmp_path / "uv"
+    stub.write_text(f'#!/bin/bash\nshift 2\nexec "{sys.executable}" "$@"\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    subprocess.run(["bash", Path(__file__).parents[1] / "scripts/ph-pipeline.sh", "merge"], check=True)
+    assert '"only"' in (tmp_path / "ph/final/ph_2026_merged.jsonl").read_text()
+
+
+def test_unicode_jsonl_resume(tmp_path, monkeypatch):
+    from codegraph_mcp.scrapers import producthunt as ph
+
+    monkeypatch.setattr(ph, "_get_token", lambda *_: "stub")
+    path = str(tmp_path / "resume")
+    items = [{"slug": "a", "description": "x\u2028y\u2029z\u0085!"}]
+    ph._save_jsonl(items, path)
+    assert ph.run_ph_scraper(days=0, resume_path=path) == items
+
+
+def _stub_scrapy(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "scrapy", SimpleNamespace(Spider=object))
+    from codegraph_mcp.scrapers import base
+
+    return base
+
+
+def test_spider_timeout_keeps_partial_feed(monkeypatch):
+    import re
+    import subprocess
+
+    base = _stub_scrapy(monkeypatch)
+    run = subprocess.run
+
+    def fake_spider(cmd, **kwargs):
+        path = re.search(r'FEEDS"\] = \{"([^"]+)', cmd[-1])[1]
+        script = f'import time; open({path!r}, "w").write("{{}}\\n{{}}\\n"); time.sleep(5)'
+        return run([cmd[0], "-c", script], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_spider)
+    assert base.run_spider(base.BaseSourceSpider, timeout=1) == [{}, {}]
+
+
+def test_refresh_oldest_revenue(monkeypatch, tmp_path):
+    from datetime import date
+
+    from codegraph_mcp.indexers.trustmrr import TrustMRRIndexer
+
+    base = _stub_scrapy(monkeypatch)
+    monkeypatch.setenv("SOURCES_ROOT", str(tmp_path))
+    indexer = TrustMRRIndexer()
+    item = {"slug": "old", "name": "Old", "revenue_30d": "$1"}
+    indexer.import_items([item] + [dict(item, slug=str(i)) for i in range(40)])
+    with sqlite3.connect(tmp_path / "search.db") as db:
+        db.execute("UPDATE docs SET meta=json_set(meta,'$.created','2001-01-01')")
+        db.execute("UPDATE docs SET meta=json_set(meta,'$.created','2000-01-01') WHERE meta LIKE '%/old%'")
+
+    def spider(cls, **kw):
+        assert "old" not in kw["skip_slugs"]
+        assert len(kw["skip_slugs"]) == 31
+        assert kw["timeout"] > 750
+        return [dict(item, revenue_30d="$9")]
+
+    monkeypatch.setattr(base, "run_spider", spider)
+    indexer.run(limit=500)
+    today = date.today().isoformat()
+    title, created, meta = _rows(
+        tmp_path,
+        "SELECT title, json_extract(meta, '$.created'), meta FROM docs JOIN fts ON fts.rowid=docs.id WHERE meta LIKE '%/old%'",
+    )[0]
+    assert created == today
+    assert "$9" in title and f"as of {today}" in meta
+
+
+def test_search_errors_stay_pending(monkeypatch, tmp_path):
+    import runpy
+    import sys
+    import urllib.request
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profiles = tmp_path / "data/ph/profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "ph_2026_profiles.jsonl").write_text(
+        "".join(f'{{"username":"{i}","points":7,"headline":"test"}}\n' for i in range(6))
+    )
+    search = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(urllib.request, "urlopen", search)
+    monkeypatch.setattr(sys, "argv", ["search", "--delay", "0"])
+    runpy.run_path(str(Path(__file__).parents[1] / "scripts/enrich-linkedin.py"))["main"]()
+    assert not (profiles / "ph_2026_linkedin_enriched.jsonl").read_text()
+    assert search.call_count == 5
+
+
+def test_error_pages_stay_pending(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from codegraph_mcp.scrapers import producthunt_browser as browser
+
+    monkeypatch.setattr(browser, "_wait_for_cf", AsyncMock(return_value=True))
+    page = AsyncMock()
+    page.goto.return_value = SimpleNamespace(status=200)
+    page.evaluate.return_value = {"ogTitle": "Error"}
+    for scrape in (browser._scrape_profile, browser._scrape_product):
+        assert asyncio.run(scrape(page, "example")) is None
+        page.goto.return_value.status = 404
+        assert asyncio.run(scrape(page, "example"))["gone"]
+        page.goto.return_value.status = 200

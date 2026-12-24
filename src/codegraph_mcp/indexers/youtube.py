@@ -188,6 +188,10 @@ def check_ytdlp() -> bool:
     return shutil.which("yt-dlp") is not None
 
 
+def is_refusal(stderr: str) -> bool:
+    return "HTTP Error 429" in stderr or "not a bot" in stderr
+
+
 def fetch_channel_videos_ytdlp(channel_handle: str, limit: int = 10) -> list[dict]:
     """Discover latest videos from a YouTube channel via yt-dlp flat playlist.
 
@@ -214,6 +218,10 @@ def fetch_channel_videos_ytdlp(channel_handle: str, limit: int = 10) -> list[dic
             text=True,
             timeout=30,
         )
+        if is_refusal(result.stderr or ""):
+            sys.exit("YouTube refused channel discovery")
+        if result.returncode:
+            sys.exit(f"Channel discovery failed: {result.stderr}")
         videos = []
         for line in result.stdout.splitlines():
             line = line.strip()
@@ -277,16 +285,19 @@ def fetch_video_metadata(video_id: str) -> dict:
                 text=True,
                 timeout=30,
             )
-            if result.returncode != 0 or not result.stdout.strip():
-                # The metadata call is refused with 429 too once the IP is blocked.
-                return {**empty, "rate_limited": "HTTP Error 429" in (result.stderr or "")}
+            if is_refusal(result.stderr or ""):
+                return {**empty, "rate_limited": True}
+            if result.returncode or not result.stdout.strip():
+                return empty
             data = json.loads(result.stdout)
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, Exception):
+    except Exception:
+        if cached_info.exists():
+            raise
         return empty
 
     title = data.get("title") or ""
     channel = data.get("channel") or ""
-    channel_handle = (data.get("uploader_id") or "").lstrip("@") or channel
+    channel_handle = (data.get("uploader_id") or "").lstrip("@")
     description = (data.get("description") or "")[:5000]
     duration = int(data.get("duration") or 0)
     tags = data.get("tags") or []
@@ -345,7 +356,7 @@ def fetch_video_metadata(video_id: str) -> dict:
                     text=True,
                     timeout=30,
                 )
-                rate_limited = "HTTP Error 429" in (proc.stderr or "")
+                rate_limited = is_refusal(proc.stderr or "")
                 for suffix in [".en.vtt", ".en-orig.vtt", ".en-US.vtt"]:
                     p = Path(f"{out_path}{suffix}")
                     if p.exists():
@@ -363,7 +374,6 @@ def fetch_video_metadata(video_id: str) -> dict:
             transcript = vtt_to_text(vtt_raw)
 
     segments = parse_vtt_segments(vtt_raw) if vtt_raw else []
-    rate_limited = rate_limited and not vtt_raw
 
     return {
         "title": title,
@@ -484,16 +494,11 @@ class YouTubeIndexer:
         channels: list[str] | None = None,
         limit: int = 10,
         dry_run: bool = False,
+        force: bool = False,
     ) -> dict:
         """Main indexing loop. Returns stats dict."""
-        from ..models import VideoChapter, VideoDoc
         from ..sources import SourceIndex
-        from .youtube_chunks import (
-            chunk_segments_by_chapters,
-            chunk_transcript_by_chapters,
-            get_text_splitter,
-            parse_chapters,
-        )
+        from .youtube_chunks import get_text_splitter
 
         idx = SourceIndex()
 
@@ -524,10 +529,6 @@ class YouTubeIndexer:
         total_chunks = 0
         total_skipped_exists = 0
         total_skipped_no_transcript = 0
-        total_rate_limited = 0
-        # A 429 is about this IP, not one video, and every further request extends
-        # the ban: after the first, the rest of the run asks YouTube nothing.
-        blocked = False
         total_with_chapters = 0
 
         splitter = get_text_splitter()
@@ -536,11 +537,6 @@ class YouTubeIndexer:
             print(f"\n{'=' * 60}")
             print(f"Channel: @{ch['handle']} ({ch['name']})")
             print(f"{'=' * 60}")
-
-            if blocked:
-                # Discovery asks YouTube too; every request extends the ban.
-                print("  skipped: YouTube is refusing this IP (429), next run")
-                continue
 
             # Discovery: yt-dlp primary → SearXNG fallback
             videos = fetch_channel_videos_ytdlp(ch["handle"], limit=limit)
@@ -567,128 +563,20 @@ class YouTubeIndexer:
                     continue
 
                 # Check if already indexed (Video node)
-                if not dry_run and idx.video_exists("youtube", video_id):
+                if not dry_run and not force and idx.video_exists("youtube", video_id):
                     total_skipped_exists += 1
-                    continue
-
-                if blocked:
-                    total_rate_limited += 1
                     continue
 
                 print(f"  Processing: {title[:60]}...")
 
-                # 1. Fetch all metadata + transcript via yt-dlp
-                meta = fetch_video_metadata(video_id)
-                transcript = meta["transcript"]
-                segments = meta.get("segments", [])
-                description = meta["description"]
-                duration_seconds = meta["duration"]
-                chapters_raw = meta["chapters"]
-                yt_tags = meta["tags"]
-                upload_date = meta.get("upload_date", "")
-
-                if (not transcript or len(transcript) < 200) and searxng_available:
-                    transcript = fetch_transcript(self.searxng_url, video_id) or ""
-
-                if not transcript or len(transcript) < 200:
-                    if meta.get("rate_limited"):
-                        # Not written, so the next run tries it again.
-                        total_rate_limited += 1
-                        blocked = True
-                        print("    YouTube rate-limited the subtitles (429): the rest waits for the next run")
-                    else:
-                        total_skipped_no_transcript += 1
-                        print("    No transcript available")
+                result = self._index_video(idx, video_id, video, ch, splitter, lambda: searxng_available, dry_run)
+                if result is None:
+                    total_skipped_no_transcript += 1
                     continue
-
-                print(
-                    f"    Transcript: {len(transcript)} chars, {len(segments)} VTT segments, Duration: {duration_seconds}s"
-                )
-
-                # 2. If yt-dlp didn't return chapters, try parsing from description
-                if not chapters_raw and description:
-                    chapters_raw = parse_chapters(description)
-
-                # 3. Build chunks
-                chunks: list[dict] = []
-                if segments and duration_seconds > 0:
-                    chunks = chunk_segments_by_chapters(segments, chapters_raw, duration_seconds)
-                    if chunks and chapters_raw:
-                        total_with_chapters += 1
-                        print(f"    Chapters: {len(chapters_raw)}, Chunks: {len(chunks)} (VTT timestamps)")
-                    elif chunks:
-                        print(f"    No chapters, Chunks: {len(chunks)} (VTT timestamps)")
-
-                if not chunks and chapters_raw and duration_seconds > 0:
-                    chunks = chunk_transcript_by_chapters(transcript, chapters_raw, duration_seconds)
-                    if chunks:
-                        total_with_chapters += 1
-                        print(f"    Chapters: {len(chapters_raw)}, Chunks: {len(chunks)} (proportional)")
-
-                if not chunks:
-                    raw_chunks = splitter.chunks(transcript)
-                    for i, text in enumerate(raw_chunks):
-                        if text.strip():
-                            chunks.append(
-                                {
-                                    "text": text.strip(),
-                                    "chapter": "",
-                                    "start_time": "",
-                                    "start_seconds": 0.0,
-                                    "chunk_index": i,
-                                }
-                            )
-                    print(f"    No chapters, TextSplitter: {len(chunks)} chunks")
-
-                # 4. Add description as extra chunk if substantial
-                if description and len(description) > 50:
-                    chunks.append(
-                        {
-                            "text": description[:1500],
-                            "chapter": "",
-                            "start_time": "",
-                            "start_seconds": 0.0,
-                            "chunk_index": len(chunks),
-                            "chunk_type": "description",
-                        }
-                    )
-
-                # 5. Build VideoDoc
-                video_chapters = [
-                    VideoChapter(
-                        title=c["title"],
-                        start_time=c["start_time"],
-                        start_seconds=c["start_seconds"],
-                    )
-                    for c in chapters_raw
-                ]
-
-                doc_id = hashlib.md5(f"yt:{video_id}".encode()).hexdigest()
-                video_doc = VideoDoc(
-                    video_id=video_id,
-                    doc_id=doc_id,
-                    source_name=ch["handle"],
-                    title=title,
-                    description=description,
-                    url=f"https://youtube.com/watch?v={video_id}",
-                    created=upload_date or video.get("publishedDate", "")[:10],
-                    tags=",".join([ch["handle"], "youtube", *yt_tags[:5]]),
-                    duration_seconds=duration_seconds,
-                    chapters=video_chapters,
-                    transcript=transcript,
-                )
-
-                if dry_run:
-                    print(f"    [DRY] {len(chunks)} chunks")
-                    total_indexed += 1
-                    total_chunks += len(chunks)
-                    continue
-
-                # 6. Upsert into graph
-                n_chunks = idx.upsert_video("youtube", video_doc, chunks, channel_name=ch["name"])
+                count, has_chapters = result
                 total_indexed += 1
-                total_chunks += n_chunks
-                print(f"    Indexed: {n_chunks} chunks")
+                total_chunks += count
+                total_with_chapters += has_chapters
 
         # Summary
         stats = {
@@ -706,149 +594,149 @@ class YouTubeIndexer:
         print(f"  With chapters:           {total_with_chapters}")
         print(f"  Skipped (exists):        {total_skipped_exists}")
         print(f"  Skipped (no transcript): {total_skipped_no_transcript}")
-        print(f"  Rate-limited (429, retried next run): {total_rate_limited}")
-        if total_rate_limited:
-            print("  YouTube refused subtitles for this IP; run the refresh again in a few hours.")
         print(f"{'=' * 60}")
 
         return stats
 
-    def index_url(self, urls: list[str], dry_run: bool = False) -> dict:
-        """Index specific videos by URL. No SearXNG needed — uses yt-dlp directly."""
+    def _index_video(self, idx, video_id, video, channel, splitter, fallback, dry_run):
         from ..models import VideoChapter, VideoDoc
-        from ..sources import SourceIndex
         from .youtube_chunks import (
             chunk_segments_by_chapters,
             chunk_transcript_by_chapters,
-            get_text_splitter,
             parse_chapters,
         )
 
-        if not check_ytdlp():
-            print("yt-dlp not found. Install: brew install yt-dlp", file=sys.stderr)
-            sys.exit(1)
+        cached = (VTT_DIR / f"{video_id}.vtt").exists() and (VTT_DIR / f"{video_id}.info.json").exists()
+        if not channel and not cached and not check_ytdlp():
+            raise RuntimeError("yt-dlp not found")
+        meta = fetch_video_metadata(video_id)
+        if meta.get("rate_limited"):
+            sys.exit(f"YouTube refused requests for {video_id}")
+        title = meta.get("title") or video.get("title") or video_id
+        channel_name = meta.get("channel") or channel.get("name", "")
+        channel_handle = meta.get("channel_handle", "") or channel.get("handle") or channel_name
+        transcript = meta["transcript"]
+        segments = meta.get("segments", [])
+        description = meta["description"]
+        duration_seconds = meta["duration"]
+        chapters_raw = meta["chapters"]
+        yt_tags = meta["tags"]
+        upload_date = meta.get("upload_date", "")
+
+        if cached and len(transcript or "") < 200 and not dry_run:
+            with (VTT_DIR.parent / "given-up.txt").open("a", encoding="utf-8") as out:
+                print(video_id, file=out)
+        if len(transcript or "") < 200 and not cached and fallback():
+            transcript = fetch_transcript(self.searxng_url, video_id) or ""
+        if len(transcript or "") < 200:
+            print(f"    No transcript for {video_id}")
+            return None
+
+        print(f"  Title: {title[:70]}")
+        print(f"  Channel: {channel_handle}")
+        print(f"  Transcript: {len(transcript)} chars, {len(segments)} segments, {duration_seconds}s")
+
+        if not chapters_raw and description:
+            chapters_raw = parse_chapters(description)
+
+        chunks: list[dict] = []
+        if segments and duration_seconds > 0:
+            chunks = chunk_segments_by_chapters(segments, chapters_raw, duration_seconds)
+
+        if not chunks and chapters_raw and duration_seconds > 0:
+            chunks = chunk_transcript_by_chapters(transcript, chapters_raw, duration_seconds)
+
+        if not chunks:
+            raw_chunks = splitter.chunks(transcript)
+            for i, text in enumerate(raw_chunks):
+                if text.strip():
+                    chunks.append(
+                        {
+                            "text": text.strip(),
+                            "chapter": "",
+                            "start_time": "",
+                            "start_seconds": 0.0,
+                            "chunk_index": i,
+                        }
+                    )
+
+        if description and len(description) > 50:
+            chunks.append(
+                {
+                    "text": description[:1500],
+                    "chapter": "",
+                    "start_time": "",
+                    "start_seconds": 0.0,
+                    "chunk_index": len(chunks),
+                    "chunk_type": "description",
+                }
+            )
+
+        video_chapters = [
+            VideoChapter(
+                title=c["title"],
+                start_time=c["start_time"],
+                start_seconds=c["start_seconds"],
+            )
+            for c in chapters_raw
+        ]
+
+        doc_id = hashlib.md5(f"yt:{video_id}".encode()).hexdigest()
+        video_doc = VideoDoc(
+            video_id=video_id,
+            doc_id=doc_id,
+            source_name=channel_handle,
+            title=title,
+            description=description,
+            url=f"https://youtube.com/watch?v={video_id}",
+            created=upload_date or video.get("publishedDate", "")[:10],
+            tags=",".join([channel_handle, "youtube", *yt_tags[:5]]),
+            duration_seconds=duration_seconds,
+            chapters=video_chapters,
+            transcript=transcript,
+        )
+
+        if dry_run:
+            print(f"    [DRY] {len(chunks)} chunks")
+            return len(chunks), bool(chapters_raw)
+        count = idx.upsert_video("youtube", video_doc, chunks, channel_name=channel_name or channel_handle)
+        print(f"    Indexed: {count} chunks")
+        return count, bool(chapters_raw)
+
+    def index_url(self, urls: list[str], dry_run: bool = False, force: bool = False) -> dict:
+        from functools import cache
+
+        from ..sources import SourceIndex
+        from .youtube_chunks import get_text_splitter
+
+        @cache
+        def fallback():
+            return check_searxng(self.searxng_url)
 
         idx = SourceIndex()
         splitter = get_text_splitter()
-
-        total_indexed = 0
-        total_chunks = 0
-
+        total_indexed = total_chunks = 0
+        failed = False
         for url in urls:
             video_id = extract_video_id(url)
             if not video_id:
                 print(f"  Cannot parse video ID from: {url}", file=sys.stderr)
+                failed = True
                 continue
+            try:
+                if not dry_run and not force and idx.video_exists("youtube", video_id):
+                    print(f"  Already indexed: {video_id}")
+                    continue
+                result = self._index_video(idx, video_id, {}, {}, splitter, fallback, dry_run)
+                if result:
+                    total_indexed += 1
+                    total_chunks += result[0]
+            except Exception as exc:
+                failed = True
+                print(f"Error indexing {video_id}: {exc}", file=sys.stderr)
 
-            if not dry_run and idx.video_exists("youtube", video_id):
-                print(f"  Already indexed: {video_id}")
-                continue
-
-            print(f"  Fetching: {video_id}...")
-            meta = fetch_video_metadata(video_id)
-            title = meta.get("title") or video_id
-            channel_name = meta.get("channel", "")
-            channel_handle = meta.get("channel_handle", "") or channel_name
-            transcript = meta["transcript"]
-            segments = meta.get("segments", [])
-            description = meta["description"]
-            duration_seconds = meta["duration"]
-            chapters_raw = meta["chapters"]
-            yt_tags = meta["tags"]
-            upload_date = meta.get("upload_date", "")
-
-            if not transcript or len(transcript) < 200:
-                # Try SearXNG fallback
-                if check_searxng(self.searxng_url):
-                    transcript = fetch_transcript(self.searxng_url, video_id) or ""
-
-            if not transcript or len(transcript) < 200:
-                if meta.get("rate_limited"):
-                    print("    YouTube refused this IP (HTTP 429): run again in a few hours", file=sys.stderr)
-                    break
-                print(f"    No transcript for {video_id}")
-                continue
-
-            print(f"  Title: {title[:70]}")
-            print(f"  Channel: {channel_handle}")
-            print(f"  Transcript: {len(transcript)} chars, {len(segments)} segments, {duration_seconds}s")
-
-            if not chapters_raw and description:
-                chapters_raw = parse_chapters(description)
-
-            chunks: list[dict] = []
-            if segments and duration_seconds > 0:
-                chunks = chunk_segments_by_chapters(segments, chapters_raw, duration_seconds)
-
-            if not chunks and chapters_raw and duration_seconds > 0:
-                chunks = chunk_transcript_by_chapters(transcript, chapters_raw, duration_seconds)
-
-            if not chunks:
-                raw_chunks = splitter.chunks(transcript)
-                for i, text in enumerate(raw_chunks):
-                    if text.strip():
-                        chunks.append(
-                            {
-                                "text": text.strip(),
-                                "chapter": "",
-                                "start_time": "",
-                                "start_seconds": 0.0,
-                                "chunk_index": i,
-                            }
-                        )
-
-            if description and len(description) > 50:
-                chunks.append(
-                    {
-                        "text": description[:1500],
-                        "chapter": "",
-                        "start_time": "",
-                        "start_seconds": 0.0,
-                        "chunk_index": len(chunks),
-                        "chunk_type": "description",
-                    }
-                )
-
-            video_chapters = [
-                VideoChapter(
-                    title=c["title"],
-                    start_time=c["start_time"],
-                    start_seconds=c["start_seconds"],
-                )
-                for c in chapters_raw
-            ]
-
-            doc_id = hashlib.md5(f"yt:{video_id}".encode()).hexdigest()
-            video_doc = VideoDoc(
-                video_id=video_id,
-                doc_id=doc_id,
-                source_name=channel_handle,
-                title=title,
-                description=description,
-                url=f"https://youtube.com/watch?v={video_id}",
-                created=upload_date,
-                tags=",".join([channel_handle, "youtube", *yt_tags[:5]]),
-                duration_seconds=duration_seconds,
-                chapters=video_chapters,
-                transcript=transcript,
-            )
-
-            if dry_run:
-                print(f"    [DRY] {len(chunks)} chunks")
-                total_indexed += 1
-                total_chunks += len(chunks)
-                continue
-
-            n_chunks = idx.upsert_video(
-                "youtube",
-                video_doc,
-                chunks,
-                channel_name=channel_name or channel_handle,
-            )
-            total_indexed += 1
-            total_chunks += n_chunks
-            print(f"    Indexed: {n_chunks} chunks")
-
+        if failed:
+            sys.exit(1)
         print(f"\nIndexed {total_indexed} videos, {total_chunks} chunks")
         return {"videos_indexed": total_indexed, "total_chunks": total_chunks}
 

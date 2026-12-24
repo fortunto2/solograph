@@ -36,21 +36,38 @@ if ! "${SSH[@]}" "$HOST" "mkdir -p $REMOTE"; then
   exit 1
 fi
 sqlite3 "$DB" "SELECT video_id FROM videos" > "$TMP/known.txt"
+if [ -f "$YT/given-up.txt" ]; then cat "$YT/given-up.txt" >> "$TMP/known.txt"; fi
 rsync -e "${SSH[*]}" -q "$(readlink -f "$YT/channels.yaml")" "$HOST:$REMOTE/channels.yaml"
 rsync -e "${SSH[*]}" -q "$TMP/known.txt" "$HOST:$REMOTE/known.txt"
 
-# Only pairs: the fetcher writes .info.json first and .vtt last, so a .vtt means both are there.
-"${SSH[@]}" "$HOST" "cd $REMOTE && for v in *.vtt; do [ -e \"\$v\" ] && [ -e \"\${v%.vtt}.info.json\" ] && echo \"\${v%.vtt}\"; done; true" > "$TMP/ready.txt"
-if [ ! -s "$TMP/ready.txt" ]; then
-  echo "$(date '+%F %T') yt-pull: nothing new on $HOST"
-  exit 0
+# An interrupted transfer may already have moved just the metadata.
+"${SSH[@]}" "$HOST" "cd $REMOTE && for v in *.vtt; do [ -e \"\$v\" ] || continue; echo \"\$v\"; [ ! -e \"\${v%.vtt}.info.json\" ] || echo \"\${v%.vtt}.info.json\"; done; true" > "$TMP/remote"
+: > "$TMP/files.txt"
+while read -r file; do
+  case "$file" in
+    *.vtt)
+      info="${file%.vtt}.info.json"
+      if grep -Fxq -- "$info" "$TMP/remote"; then
+        echo "$info" >> "$TMP/files.txt"
+      elif [ ! -f "$VTT/$info" ]; then
+        continue
+      fi
+      echo "$file" >> "$TMP/files.txt"
+      ;;
+  esac
+done < "$TMP/remote"
+if [ -s "$TMP/files.txt" ]; then
+  rsync -e "${SSH[*]}" -q --remove-source-files --files-from="$TMP/files.txt" "$HOST:$REMOTE/" "$VTT/"
 fi
-sed -e 's/$/.info.json/' "$TMP/ready.txt" > "$TMP/files.txt"
-sed -e 's/$/.vtt/' "$TMP/ready.txt" >> "$TMP/files.txt"
-rsync -e "${SSH[*]}" -q --remove-source-files --files-from="$TMP/files.txt" "$HOST:$REMOTE/" "$VTT/"
 
-n=$(wc -l < "$TMP/ready.txt" | tr -d ' ')
-echo "$(date '+%F %T') yt-pull: $n videos from $HOST, indexing"
+# Local pairs survive a failed indexer even after the spool is empty.
+for file in "$VTT"/*.vtt; do
+  [ -f "$file" ] && [ -f "${file%.vtt}.info.json" ] || continue
+  id=${file##*/}
+  echo "${id%.vtt}"
+done > "$TMP/local"
+grep -Fvx -f "$TMP/known.txt" "$TMP/local" > "$TMP/ready.txt" || [ "$?" = 1 ]
+[ -s "$TMP/ready.txt" ] || exit 0
 args=()
 while read -r id; do args+=(-u "https://www.youtube.com/watch?v=$id"); done < "$TMP/ready.txt"
-solograph-cli index-youtube "${args[@]}" | grep -E "Indexed|Already|No transcript|Error|error" || true
+solograph-cli index-youtube "${args[@]}" | { grep -E "Indexed|Already|No transcript|Error|error" || true; }

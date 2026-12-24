@@ -18,6 +18,8 @@ from typing import ClassVar
 
 import scrapy
 
+from ..sources import read_jsonl
+
 
 class BaseSourceSpider(scrapy.Spider):
     """Base spider with common patterns for source scraping.
@@ -99,6 +101,7 @@ with open("{kwargs_path}") as f:
 
 settings = dict({spider_name}.custom_settings)
 settings["FEEDS"] = {{"{output_path}": {{"format": "jsonlines"}}}}
+settings["CLOSESPIDER_TIMEOUT"] = {max(1, timeout - 60)}
 settings["LOG_LEVEL"] = "WARNING"
 
 process = CrawlerProcess(settings)
@@ -107,34 +110,23 @@ process.start()
 """
 
     # Run in subprocess with same Python
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-
-    # Clean up kwargs file
-    Path(kwargs_path).unlink(missing_ok=True)
-
-    if result.returncode != 0:
-        stderr = result.stderr.strip()
-        if stderr:
-            lines = stderr.splitlines()[-5:]
-            for line in lines:
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if result.returncode:
+            for line in result.stderr.strip().splitlines()[-5:]:
                 print(f"  Spider error: {line}", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print(f"Spider timed out after {timeout}s, reading partial feed", file=sys.stderr)
+    finally:
+        Path(kwargs_path).unlink(missing_ok=True)
 
-    # Read collected items from JSONL
-    items = []
     output = Path(output_path)
-    if output.exists():
-        for line in output.read_text().splitlines():
-            line = line.strip()
-            if line:
-                try:
-                    items.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
+    try:
+        return read_jsonl(output)
+    finally:
         output.unlink(missing_ok=True)
-
-    return items

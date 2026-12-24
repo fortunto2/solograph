@@ -34,6 +34,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from ..sources import read_jsonl
+
 try:
     import certifi
 
@@ -179,15 +181,8 @@ def run_ph_scraper(
     if resume_path:
         resume_file = Path(resume_path)
         if resume_file.exists():
-            for line in resume_file.read_text().splitlines():
-                line = line.strip()
-                if line:
-                    try:
-                        item = json.loads(line)
-                        items.append(item)
-                        skip_set.add(item.get("slug", ""))
-                    except json.JSONDecodeError:
-                        pass
+            items = read_jsonl(resume_file)
+            skip_set.update(item.get("slug", "") for item in items)
             if items:
                 print(f"  Resumed: {len(items)} products from {resume_path}", file=sys.stderr)
 

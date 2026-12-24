@@ -11,8 +11,10 @@ transcript is written chunk by chunk, so a hit carries a timestamped URL.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from .fts import FtsStore, _fold
@@ -171,6 +173,27 @@ def _timestamped(url: str, seconds) -> str:
     if not url or not seconds:
         return url
     return f"{url}{'&' if '?' in url else '?'}t={int(seconds)}s"
+
+
+def read_jsonl(path: str | Path) -> list[dict]:
+    items = []
+    bad = 0
+    with Path(path).open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                bad += 1
+                continue
+            if isinstance(item, dict):
+                items.append(item)
+            else:
+                bad += 1
+    if bad:
+        print(f"{path}: skipped {bad} invalid JSONL lines", file=sys.stderr)
+    return items
 
 
 class SourceIndex:
@@ -336,6 +359,15 @@ class SourceIndex:
         return bool(keys or vids)
 
     # ── what the writers ask before writing ───────────────────────
+
+    def urls_by_date(self, source_name: str) -> list[tuple[str, str]]:
+        with self._store.transaction() as db:
+            return db.execute(
+                """SELECT json_extract(meta, '$.url'), coalesce(json_extract(meta, '$.created'), '')
+                   FROM docs WHERE kind = ? AND json_extract(meta, '$.type') = 'doc'
+                   ORDER BY 2, 1""",
+                (source_name,),
+            ).fetchall()
 
     def get_all_urls(self, source_name: str) -> set[str]:
         with self._store.transaction() as db:

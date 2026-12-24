@@ -21,6 +21,8 @@ import json
 import sys
 from pathlib import Path
 
+from ..sources import read_jsonl
+
 BASE_URL = "https://www.producthunt.com"
 
 # JS: extract product data from rendered PH page
@@ -321,7 +323,11 @@ async def _scrape_product(page, slug: str) -> dict | None:
     """Navigate to /posts/{slug} for product data, then /products/{slug}/makers for real makers."""
     url = f"{BASE_URL}/posts/{slug}"
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if response and response.status == 404:
+            return {"slug": slug, "name": slug, "gone": True, "_source": "browser"}
+        if response and response.status >= 400:
+            return None
 
         # Wait for CF if needed (usually instant after first solve)
         if not await _wait_for_cf(page, timeout=10):
@@ -338,7 +344,7 @@ async def _scrape_product(page, slug: str) -> dict | None:
             await page.wait_for_timeout(3000)
 
         data = await page.evaluate(EXTRACT_PRODUCT_JS)
-        if not data:
+        if not data or (not data.get("jsonLd") and data.get("votesCount") is None):
             return None
 
         result = _parse_product(slug, data)
@@ -401,6 +407,12 @@ async def _scrape_leaderboard(page, date_str: str) -> list[str]:
         return []
 
 
+def is_enriched(item: dict) -> bool:
+    return item.get("_source") == "browser" or any(
+        isinstance(m, dict) and "role" in m for m in item.get("makers") or []
+    )
+
+
 async def _run_browser_scraper(
     slugs: list[str] | None = None,
     from_date: str | None = None,
@@ -426,18 +438,11 @@ async def _run_browser_scraper(
     if resume_path:
         rp = Path(resume_path)
         if rp.exists():
-            for line in rp.read_text().splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
+            for item in read_jsonl(rp):
+                if is_enriched(item):
+                    item["_source"] = "browser"
                     items.append(item)
-                    s = item.get("slug", "")
-                    if s:
-                        skip_set.add(s)
-                except json.JSONDecodeError:
-                    pass
+                    skip_set.add(item.get("slug", ""))
             if items:
                 print(f"  Resumed: {len(items)} products from {resume_path}", file=sys.stderr)
 
@@ -519,6 +524,7 @@ async def _run_browser_scraper(
             for i, slug in enumerate(target_slugs):
                 item = await _scrape_product(page, slug)
                 if item:
+                    item["_source"] = "browser"
                     items.append(item)
                     all_people = item.get("makers", [])
                     n_makers = sum(1 for m in all_people if m.get("role") == "maker")
@@ -569,6 +575,7 @@ async def _run_browser_scraper(
                         failed += 1
                         print(f"  [{done}/{total}] {slug}: ERROR {result}", file=sys.stderr)
                     elif result:
+                        result["_source"] = "browser"
                         items.append(result)
                         makers_str = ", ".join(f"@{m.get('username', '?')}" for m in result.get("makers", [])[:3])
                         print(
@@ -718,7 +725,11 @@ async def _scrape_profile(page, username: str) -> dict | None:
     """Navigate to /@username and extract profile data."""
     url = f"{BASE_URL}/@{username}"
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if response and response.status == 404:
+            return {"username": username, "gone": True}
+        if response and response.status >= 400:
+            return None
         if not await _wait_for_cf(page, timeout=10):
             return None
         try:
@@ -727,7 +738,9 @@ async def _scrape_profile(page, username: str) -> dict | None:
             await page.wait_for_timeout(3000)
 
         data = await page.evaluate(EXTRACT_PROFILE_JS)
-        if not data:
+        if not data or (
+            username.casefold() not in (data.get("ogTitle") or "").casefold() and data.get("followersCount") is None
+        ):
             return None
 
         return {
@@ -768,18 +781,8 @@ async def _run_profile_scraper(
     if resume_path:
         rp = Path(resume_path)
         if rp.exists():
-            for line in rp.read_text().splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    items.append(item)
-                    u = item.get("username", "")
-                    if u:
-                        skip_set.add(u)
-                except json.JSONDecodeError:
-                    pass
+            items = read_jsonl(rp)
+            skip_set.update(item.get("username", "") for item in items)
             if items:
                 print(f"  Resumed: {len(items)} profiles from {resume_path}", file=sys.stderr)
 

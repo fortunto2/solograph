@@ -16,6 +16,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from codegraph_mcp.sources import read_jsonl
+
 # --- Config ---
 SEARXNG_URL = "http://localhost:8013"
 SOLO_CONFIG = Path.home() / ".solo/config.yaml"
@@ -30,7 +32,7 @@ def get_data_root():
     return Path.home() / "data"
 
 
-def search_linkedin(query: str, max_results: int = 5) -> list[dict]:
+def search_linkedin(query: str, max_results: int = 5) -> list[dict] | None:
     """Search via SearXNG Tavily-compatible API (POST /search)."""
     payload = json.dumps(
         {
@@ -48,10 +50,10 @@ def search_linkedin(query: str, max_results: int = 5) -> list[dict]:
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read())
-            return data.get("results", [])
+            return data["results"] if isinstance(data.get("results"), list) else None
     except Exception as e:
         print(f"    Search error: {e}", file=sys.stderr)
-        return []
+        return None
 
 
 def extract_name_parts(username: str) -> list[str]:
@@ -122,27 +124,11 @@ def main():
     output_path = ph / "profiles/ph_2026_linkedin_enriched.jsonl"
 
     # Load existing profiles
-    profiles = {}
-    for line in profiles_path.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            p = json.loads(line)
-            profiles[p["username"]] = p
-        except (json.JSONDecodeError, KeyError):
-            pass
+    profiles = {p["username"]: p for p in read_jsonl(profiles_path) if p.get("username")}
 
-    # Load already enriched (for resume)
     already_done = set()
     if output_path.exists():
-        for line in output_path.read_text().splitlines():
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-                already_done.add(item["username"])
-            except (json.JSONDecodeError, KeyError):
-                pass
+        already_done = {p["username"] for p in read_jsonl(output_path) if p.get("username")}
         if already_done:
             print(f"Resumed: {len(already_done)} already enriched", file=sys.stderr)
 
@@ -169,6 +155,7 @@ def main():
 
     found = 0
     not_found = 0
+    errors = 0
 
     with open(output_path, "a") as f:
         for i, p in enumerate(targets):
@@ -186,6 +173,14 @@ def main():
                 query = f"site:linkedin.com/in {headline[:60]}"
 
             results = search_linkedin(query)
+            if results is None:
+                errors += 1
+                if errors >= 5:
+                    print("Stopping after five consecutive search errors", file=sys.stderr)
+                    break
+                time.sleep(args.delay)
+                continue
+            errors = 0
             li_url = extract_linkedin_url(results, username=username, headline=headline)
 
             if li_url:

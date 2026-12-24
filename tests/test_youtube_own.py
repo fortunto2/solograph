@@ -60,3 +60,32 @@ def test_iso_durations():
     assert yt_own.iso_duration("PT35M59S") == 2159
     assert yt_own.iso_duration("P1DT1S") == 86401
     assert yt_own.iso_duration("") == 0
+
+
+def test_captionless_budget(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "googleapiclient.errors", SimpleNamespace(HttpError=RuntimeError))
+    calls = []
+
+    class Client:
+        def captions(self):
+            return self
+
+        def list(self, part, videoId):
+            calls.append(videoId)
+            return SimpleNamespace(
+                execute=lambda: {"items": [_track("en", "standard")] if videoId == VIDEO["id"] else []}
+            )
+
+        def download(self, **kwargs):
+            return SimpleNamespace(execute=lambda: VTT)
+
+    videos = [{"id": str(i)} for i in range(24)] + [VIDEO]
+    monkeypatch.setattr(yt_own, "client", lambda _: Client())
+    monkeypatch.setattr(yt_own, "public_uploads", lambda _: ("example", videos))
+    for _ in range(2):
+        ready = yt_own.channel(tmp_path, set(), {"budget": 6000, "written": 0}, tmp_path)
+    assert ready == [VIDEO["id"]]
+    assert len(calls) == 25
