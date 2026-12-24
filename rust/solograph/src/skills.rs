@@ -42,7 +42,7 @@ projects, notes, decisions, tasks or clients (the map of what lives where), and 
 a decision, finding or handoff for later sessions and other agents.";
 
 /// Added when a mail index exists.
-const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (Gmail operators work); \
+const MAIL_INSTRUCTIONS: &str = "- mail_search: the user's Gmail boxes, a local index (from: to: label: is: after: newer_than: work; subject: and OR do not); \
 mail_people: correspondents; mail_graph: a person's contacts, first contact, or the chain between two; \
 mail_inbox: what matters now and a plan for the rest; \
 mail_attachment: list or fetch an attachment. \

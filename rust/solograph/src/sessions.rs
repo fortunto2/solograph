@@ -29,6 +29,10 @@ pub fn derive_project_name(dir_name: &str) -> String {
 /// Claude Code writes it as tags, and every user text starting with '<' used to
 /// be dropped with them (review, 28 Oct 2026).
 fn slash_command(text: &str) -> Option<String> {
+    // Only what opens with the tags: a pasted transcript holds them too.
+    if !text.trim_start().starts_with("<command-") {
+        return None;
+    }
     let tag = |t: &str| -> Option<&str> {
         let open = format!("<{t}>");
         let start = text.find(&open)? + open.len();
@@ -40,6 +44,47 @@ fn slash_command(text: &str) -> Option<String> {
     Some(format!("{name} {args}").trim().to_string())
 }
 
+/// Blocks Claude Code writes into a user turn. Every text starting with '<' used to
+/// be dropped for their sake, a prompt after a paste or an HTML tag with them
+/// (review, 24 Dec 2026).
+const SYSTEM_TAGS: [&str; 12] = [
+    "task-notification",
+    "system-reminder",
+    "local-command-caveat",
+    "local-command-stdout",
+    "local-command-stderr",
+    "bash-input",
+    "bash-stdout",
+    "bash-stderr",
+    "command-message",
+    "ide_opened_file",
+    "ide_selection",
+    "artifact-content-authored-by-others",
+];
+static PASTE_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"</?pasted_content\b[^>]*>").expect("static regex")
+});
+
+/// A text block without the system blocks it opens with and without the tags around
+/// a paste, whose text stays. A system block that never closes is all system.
+fn own_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut rest = text;
+    while let Some(open) = rest.trim_start().strip_prefix('<') {
+        let Some(tag) = SYSTEM_TAGS.iter().find(|t| {
+            open.strip_prefix(**t)
+                .is_some_and(|r| r.starts_with(['>', ' ', '\n']))
+        }) else {
+            break;
+        };
+        let close = format!("</{tag}>");
+        let Some(at) = open.find(&close) else {
+            return "".into();
+        };
+        rest = open[at + close.len()..].trim_start();
+    }
+    PASTE_TAG.replace_all(rest, "")
+}
+
 /// Whether a user text block is what the person typed: a prompt (with or without
 /// "[Image #N]") or a slash command, not text Claude Code adds in tags
 /// (`<task-notification>`, `<local-command-stdout>`) or writes itself
@@ -47,7 +92,7 @@ fn slash_command(text: &str) -> Option<String> {
 /// lines, judged before the text.
 pub fn typed(text: &str) -> bool {
     slash_command(text).is_some()
-        || !(text.starts_with('<') || text.starts_with("[Request interrupted"))
+        || !(own_text(text).trim().is_empty() || text.starts_with("[Request interrupted"))
 }
 
 /// A path as one shell word.
@@ -125,7 +170,10 @@ pub fn transcript_files(projects_dir: &Path) -> Option<Vec<(String, PathBuf)>> {
 const USER: &[u8] = br#""type":"user""#;
 const ASSISTANT: &[u8] = br#""type":"assistant""#;
 const TITLE: &[u8] = br#""type":"ai-title""#;
-const SKIP_USER: [&[u8]; 2] = [br#""toolUseResult""#, br#""isMeta":true"#];
+const META: &[u8] = br#""isMeta":true"#;
+const TOOL_RESULT: &[u8] = br#""toolUseResult""#;
+/// The one tool result that is the person's words: the answers of a question dialog.
+const ANSWERS: &[u8] = br#""answers":{"#;
 const TEXT_BLOCK: &[u8] = br#""type":"text""#;
 const FILE_TOOLS: [&str; 2] = ["Edit", "Write"];
 const FILE_TOOL_MARKERS: [&[u8]; 2] = [br#""name":"Edit""#, br#""name":"Write""#];
@@ -136,7 +184,7 @@ fn has(hay: &[u8], needle: &[u8]) -> bool {
 
 fn worth_parsing(line: &[u8]) -> bool {
     if has(line, USER) {
-        !SKIP_USER.iter().any(|m| has(line, m))
+        !has(line, META) && (!has(line, TOOL_RESULT) || has(line, ANSWERS))
     } else if has(line, ASSISTANT) {
         has(line, TEXT_BLOCK) || FILE_TOOL_MARKERS.iter().any(|m| has(line, m))
     } else {
@@ -144,11 +192,46 @@ fn worth_parsing(line: &[u8]) -> bool {
     }
 }
 
-/// The searchable text of a transcript from `offset` on, and where reading stopped.
-///
-/// Prompts, answers and edited files, in order. Skill expansions (isMeta) are
-/// skipped. A last line without its newline is still being written: reading
-/// stops before it, and `end` says where to resume.
+/// What was asked and answered in a question dialog: "question\nanswer", with the
+/// note the person added, one per question.
+fn dialog_answers(result: &Value) -> Vec<String> {
+    let (Some(answers), Some(_)) = (
+        result.get("answers").and_then(Value::as_object),
+        result.get("questions").and_then(Value::as_array),
+    ) else {
+        return Vec::new();
+    };
+    answers
+        .iter()
+        .filter_map(|(q, a)| {
+            let a = a.as_str().map_or_else(|| a.to_string(), str::to_string);
+            let note = result["annotations"][q]["notes"].as_str().unwrap_or("");
+            Some(format!("{q}\n{a} {note}").trim_end().to_string()).filter(|t| !t.is_empty())
+        })
+        .collect()
+}
+
+const CWD_KEY: &[u8] = br#""cwd":""#;
+
+/// Add the working directories a raw line names to `seen`. Found in the bytes: most
+/// lines are tool results that are never parsed, and `cd` moves the session on them.
+fn note_cwds(line: &[u8], seen: &mut Vec<String>) {
+    for at in memmem::find_iter(line, CWD_KEY) {
+        let from = at + CWD_KEY.len() - 1;
+        let mut end = from + 1;
+        while end < line.len() && line[end] != b'"' {
+            end += if line[end] == b'\\' { 2 } else { 1 };
+        }
+        if let Some(raw) = line.get(from..=end)
+            && let Ok(cwd) = serde_json::from_slice::<String>(raw)
+            && !cwd.is_empty()
+            && !seen.contains(&cwd)
+        {
+            seen.push(cwd);
+        }
+    }
+}
+
 static IMAGE_MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^\s*(\[Image #\d+\]\s*)+").expect("static regex")
 });
@@ -170,6 +253,9 @@ pub fn clean_title(text: &str) -> Option<String> {
 /// their prompts as "1. …"; live documents start with theirs.
 /// `PRAGMA user_version` of a session index whose titles have been through retitle().
 const TITLES_CLEANED: i64 = 1;
+/// The same, once the transcripts still on disk are due to be read again in full by
+/// a reader that keeps more of them. Bump it when read_transcript does.
+const REREAD: i64 = 2;
 
 fn retitle(store: &FtsStore) -> Result<usize> {
     let rows: Vec<(i64, String, String)> = store
@@ -208,12 +294,18 @@ fn retitle(store: &FtsStore) -> Result<usize> {
     Ok(fixed)
 }
 
+/// The searchable text of a transcript from `offset` on, and where reading stopped.
+///
+/// Prompts, answers and edited files, in order. Skill expansions (isMeta) are
+/// skipped. A last line without its newline is still being written: reading
+/// stops before it, and `end` says where to resume.
 pub fn read_transcript(path: &Path, offset: i64) -> Result<Doc> {
     let mut file = BufReader::with_capacity(1 << 20, File::open(path)?);
     file.seek(SeekFrom::Start(offset as u64))?;
     let (mut parts, mut title, mut first_prompt) =
         (Vec::<String>::new(), String::new(), String::new());
     let mut meta: Map<String, Value> = Map::new();
+    let mut cwds: Vec<String> = Vec::new();
     let mut end = offset;
     let mut raw = Vec::new();
     loop {
@@ -222,6 +314,7 @@ pub fn read_transcript(path: &Path, offset: i64) -> Result<Doc> {
             break;
         }
         end += raw.len() as i64;
+        note_cwds(&raw, &mut cwds);
         if !worth_parsing(&raw) {
             continue;
         }
@@ -250,6 +343,10 @@ pub fn read_transcript(path: &Path, offset: i64) -> Result<Doc> {
             meta.entry("started_at").or_insert_with(|| ts.clone());
             meta.insert("ended_at".into(), ts.clone());
         }
+        if let Some(result) = obj.get("toolUseResult") {
+            parts.extend(dialog_answers(result));
+            continue;
+        }
         let content = obj.get("message").and_then(|m| m.get("content"));
         let blocks: Vec<Value> = match content {
             Some(Value::String(s)) => vec![json!({"type": "text", "text": s})],
@@ -267,11 +364,14 @@ pub fn read_transcript(path: &Path, offset: i64) -> Result<Doc> {
                             first_prompt = cmd.clone();
                         }
                         parts.push(cmd);
-                    } else if text.chars().count() > 5 && !text.starts_with('<') {
-                        parts.push(text.to_string());
+                        continue;
+                    }
+                    let text = own_text(text);
+                    if text.trim().chars().count() > 5 {
                         if typ == "user" && first_prompt.is_empty() {
-                            first_prompt = clean_title(text).unwrap_or_default();
+                            first_prompt = clean_title(&text).unwrap_or_default();
                         }
+                        parts.push(text.into_owned());
                     }
                 }
                 Some("tool_use")
@@ -293,19 +393,20 @@ pub fn read_transcript(path: &Path, offset: i64) -> Result<Doc> {
             }
         }
     }
-    if offset == 0 {
-        if title.is_empty() {
-            title = first_prompt
-                .replace('\n', " ")
-                .trim()
-                .chars()
-                .take(200)
-                .collect();
-        }
-    } else {
-        for k in ["started_at", "project_path", "branch"] {
-            meta.shift_remove(k);
-        }
+    if offset == 0 && title.is_empty() {
+        title = first_prompt
+            .replace('\n', " ")
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
+    }
+    // Only a session that moved carries the list: privacy is judged on all of it.
+    if cwds
+        .iter()
+        .any(|c| meta.get("project_path").and_then(Value::as_str) != Some(c))
+    {
+        meta.insert("cwds".into(), json!(cwds));
     }
     let label = derive_project_name(
         &path
@@ -347,25 +448,37 @@ pub fn read_transcript(path: &Path, offset: i64) -> Result<Doc> {
 }
 
 /// Rows written before a session's project was its working directory: `kind`
-/// becomes the path and `project` its last part. Writes only when a row needs it,
-/// so an index already relabelled costs one read.
+/// becomes the path and `project` its last part. The same repairs a project name
+/// that the tail of a grown session overwrote ("analyzer" for "video-analyzer",
+/// before 24 Dec 2026). Writes only when a row needs it, so an index already
+/// relabelled costs one read.
 fn relabel(store: &FtsStore) -> Result<()> {
-    let rows: Vec<(String, String)> = store
+    let name = |pp: &str| {
+        Path::new(pp)
+            .file_name()
+            .map_or_else(|| pp.to_string(), |n| n.to_string_lossy().into_owned())
+    };
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = store
         .db
         .prepare(
-            "SELECT doc_id, json_extract(meta, '$.project_path') AS pp FROM docs \
-             WHERE coalesce(pp, '') != '' AND kind IS NOT pp",
+            "SELECT doc_id, json_extract(meta, '$.project_path') AS pp, kind, \
+             json_extract(meta, '$.project') FROM docs WHERE coalesce(pp, '') != ''",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    if rows.is_empty() {
+    let wrong: Vec<(String, String, String)> = rows
+        .into_iter()
+        .map(|(id, pp, kind, project)| (name(&pp), id, pp, kind, project))
+        .filter(|(n, _, pp, kind, project)| {
+            kind.as_ref() != Some(pp) || project.as_ref() != Some(n)
+        })
+        .map(|(n, id, pp, ..)| (id, pp, n))
+        .collect();
+    if wrong.is_empty() {
         return Ok(());
     }
     let tx = store.db.unchecked_transaction()?;
-    for (doc_id, pp) in rows {
-        let name = Path::new(&pp)
-            .file_name()
-            .map_or_else(|| pp.clone(), |n| n.to_string_lossy().into_owned());
+    for (doc_id, pp, name) in wrong {
         tx.execute(
             "UPDATE docs SET kind = ?2, meta = json_set(meta, '$.project', ?3) WHERE doc_id = ?1",
             rusqlite::params![doc_id, pp, name],
@@ -378,39 +491,86 @@ fn relabel(store: &FtsStore) -> Result<()> {
 /// A session under a folder holding one of these is never indexed.
 pub const PRIVATE_MARKERS: [&str; 2] = [".solograph-private", ".metadata_never_index"];
 
-fn session_cwd(path: &Path) -> String {
-    let Ok(f) = File::open(path) else {
-        return String::new();
-    };
+/// Sessions once judged private, and the marked folder that made them so. The
+/// verdict outlives the marker: a folder moved, deleted or on an unmounted disk has
+/// none, and its sessions used to become searchable (review, 24 Dec 2026). Only
+/// `release` takes it back.
+const PRIVATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS solograph_private(
+    doc_id TEXT PRIMARY KEY, root TEXT NOT NULL)";
+
+/// The first working directory a transcript names, empty when it names none. An
+/// error is not "none": a file that would not open once had its text, the only
+/// copy, deleted as private.
+fn session_cwd(path: &Path) -> std::io::Result<String> {
+    let f = File::open(path)?;
     for (i, line) in BufReader::new(f).split(b'\n').enumerate() {
-        let Ok(line) = line else { break };
+        let line = line?;
         if has(&line, br#""cwd""#)
             && let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&line)
         {
-            return o
+            return Ok(o
                 .get("cwd")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_string();
+                .to_string());
         }
         if i > 200 {
             break;
         }
     }
-    String::new()
+    Ok(String::new())
+}
+
+/// The marked folder `cwd` is in, itself included.
+pub(crate) fn private_root(cwd: &str) -> Option<PathBuf> {
+    if cwd.is_empty() {
+        return None;
+    }
+    Path::new(cwd)
+        .ancestors()
+        .find(|p| PRIVATE_MARKERS.iter().any(|m| p.join(m).exists()))
+        .map(Path::to_path_buf)
 }
 
 pub(crate) fn is_private(cwd: &str) -> bool {
-    !cwd.is_empty()
-        && Path::new(cwd)
-            .ancestors()
-            .any(|p| PRIVATE_MARKERS.iter().any(|m| p.join(m).exists()))
+    private_root(cwd).is_some()
 }
 
-/// Whether a session started in `cwd` stays out of the index. No cwd at all is
-/// private too: with nothing to check, the safe answer is no.
-fn keep_out(cwd: &str) -> bool {
-    cwd.is_empty() || is_private(cwd)
+/// Which folders are private, for one sync: marked now, or remembered as marked.
+/// Each folder is looked at once.
+struct Privacy {
+    known: HashSet<String>,
+    roots: Vec<PathBuf>,
+    judged: HashMap<String, Option<PathBuf>>,
+}
+
+impl Privacy {
+    fn load(db: &rusqlite::Connection) -> Result<Self> {
+        let rows: Vec<(String, String)> = db
+            .prepare("SELECT doc_id, root FROM solograph_private")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let roots: HashSet<PathBuf> = rows.iter().map(|(_, r)| PathBuf::from(r)).collect();
+        Ok(Self {
+            known: rows.into_iter().map(|(id, _)| id).collect(),
+            roots: roots.into_iter().collect(),
+            judged: HashMap::new(),
+        })
+    }
+
+    fn root(&mut self, cwd: &str) -> Option<PathBuf> {
+        if let Some(r) = self.judged.get(cwd) {
+            return r.clone();
+        }
+        let r = private_root(cwd).or_else(|| {
+            self.roots
+                .iter()
+                .find(|r| Path::new(cwd).starts_with(r))
+                .cloned()
+        });
+        self.judged.insert(cwd.to_string(), r.clone());
+        r
+    }
 }
 
 const GONE: &str = "deleted from disk; this text is the only copy";
@@ -429,10 +589,17 @@ pub struct SessionSearch {
 /// against the transcripts of the project directory: the asking session's was
 /// written in the last minutes. The environment's id when it is one of those (or
 /// when nothing can be checked), else the only live one, else none.
-pub fn calling_session() -> Option<String> {
+///
+/// `claude`: the call comes from Claude Code. From another client or a terminal the
+/// live transcript is somebody else's, often the newest answer there is, and only an
+/// id given in the environment counts.
+pub fn calling_session(claude: bool) -> Option<String> {
     let env = std::env::var("CLAUDE_CODE_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty());
+    if !claude {
+        return env;
+    }
     let project = env_path("CLAUDE_PROJECT_DIR").or_else(|| std::env::current_dir().ok())?;
     let live = live_sessions(&claude_dir(), &project, std::time::SystemTime::now());
     pick_session(env, &live)
@@ -480,6 +647,7 @@ impl SessionSearch {
         let db = db_path.map_or_else(default_db_path, Path::to_path_buf);
         let root = sessions_root.map_or_else(claude_dir, Path::to_path_buf);
         let mut store = FtsStore::open(&db)?;
+        store.db.execute_batch(PRIVATE_TABLE)?;
         store.redact_existing()?;
         // Once per index, not per open: the scan reads every row of the FTS table,
         // bodies included (tens of MB), which made each CLI call ~2 s. New documents
@@ -489,9 +657,14 @@ impl SessionSearch {
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < TITLES_CLEANED {
             retitle(&store)?;
-            store
-                .db
-                .execute_batch(&format!("PRAGMA user_version = {TITLES_CLEANED}"))?;
+        }
+        if version < REREAD {
+            // Archived rows are left: their transcripts are gone.
+            store.db.execute_batch(&format!(
+                "BEGIN IMMEDIATE; \
+                 UPDATE docs SET mtime = NULL, offset = NULL WHERE gone = 0; \
+                 PRAGMA user_version = {REREAD}; COMMIT;"
+            ))?;
         }
         relabel(&store)?;
         Ok(Self {
@@ -505,36 +678,71 @@ impl SessionSearch {
     /// dir from that dir's first transcript, for the server's lifetime (review,
     /// 28 Oct 2026): a cwd-less first file made a private session searchable, and
     /// a marker added while the server ran was ignored.
-    fn cwd_of(&mut self, path: &Path) -> String {
+    fn cwd_of(&mut self, path: &Path) -> std::io::Result<String> {
         if let Some(c) = self.cwds.get(path) {
-            return c.clone();
+            return Ok(c.clone());
         }
-        let c = session_cwd(path);
+        let c = session_cwd(path)?;
         // Not cached while empty: the first lines of a new transcript carry none.
         if !c.is_empty() {
             self.cwds.insert(path.to_path_buf(), c.clone());
         }
-        c
+        Ok(c)
     }
 
-    /// Archived sessions (transcript deleted) whose project folder is private now.
-    fn archived_private(&self, verdict: &mut HashMap<String, bool>) -> Result<Vec<String>> {
-        let mut stmt = self.store.db.prepare(
-            "SELECT doc_id, json_extract(meta, '$.project_path') FROM docs WHERE gone = 1",
-        )?;
-        let rows: Vec<(String, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    /// Drop every stored session, archived ones too, that ran in a private folder at
+    /// any point, and remember it. Returns how many went.
+    fn purge_private(&mut self, privacy: &mut Privacy) -> Result<usize> {
+        let rows: Vec<(String, Option<String>, Option<String>)> = self
+            .store
+            .db
+            .prepare(
+                "SELECT doc_id, json_extract(meta, '$.project_path'), \
+                 json_extract(meta, '$.cwds') FROM docs",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         // An archived row with no recorded folder was imported from the old vector
         // store; there is nothing to check it against, and it is the only copy.
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, pp)| {
-                let pp = pp.filter(|p| !p.is_empty())?;
-                let private = *verdict.entry(pp.clone()).or_insert_with(|| is_private(&pp));
-                private.then_some(id)
-            })
-            .collect())
+        let mut found: Vec<(String, PathBuf)> = Vec::new();
+        for (id, pp, cwds) in rows {
+            let cwds: Vec<String> = cwds
+                .and_then(|c| serde_json::from_str(&c).ok())
+                .unwrap_or_default();
+            if let Some(root) = pp.iter().chain(&cwds).find_map(|c| privacy.root(c)) {
+                found.push((id, root));
+            }
+        }
+        self.remember_private(privacy, &found)?;
+        self.store
+            .forget(&found.iter().map(|(id, _)| id.clone()).collect())?;
+        Ok(found.len())
+    }
+
+    /// Record verdicts, before the text goes: an interrupted run leaves a session
+    /// marked and stored, which the next sync clears, never the reverse.
+    fn remember_private(&self, privacy: &mut Privacy, found: &[(String, PathBuf)]) -> Result<()> {
+        for (id, root) in found {
+            if privacy.known.insert(id.clone()) {
+                self.store.db.execute(
+                    "INSERT OR IGNORE INTO solograph_private(doc_id, root) VALUES (?, ?)",
+                    [id.as_str(), &*root.to_string_lossy()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take back the private verdict of `folder`, which no longer has a marker: its
+    /// sessions still on disk are indexed on the next sync. Returns how many.
+    pub fn release(&mut self, folder: &Path) -> Result<usize> {
+        if let Some(root) = private_root(&folder.to_string_lossy()) {
+            anyhow::bail!("{} still holds a private marker", root.display());
+        }
+        Ok(self.store.db.execute(
+            "DELETE FROM solograph_private WHERE root = ?",
+            [folder.to_string_lossy()],
+        )?)
     }
 
     /// Sync the index with the transcripts on disk. None = directory unreadable.
@@ -542,26 +750,51 @@ impl SessionSearch {
         let Some(files) = transcript_files(&self.projects_dir) else {
             return Ok(None);
         };
-        let mut verdict: HashMap<String, bool> = HashMap::new();
+        let mut privacy = Privacy::load(&self.store.db)?;
         let mut private: HashSet<String> = HashSet::new();
-        for (id, p) in &files {
-            let cwd = self.cwd_of(p);
-            if *verdict.entry(cwd.clone()).or_insert_with(|| keep_out(&cwd)) {
-                private.insert(id.clone());
+        let mut found: Vec<(String, PathBuf)> = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
+        let mut readable: Vec<(String, PathBuf)> = Vec::new();
+        for (id, p) in files {
+            if privacy.known.contains(&id) {
+                private.insert(id);
+                continue;
+            }
+            match self.cwd_of(&p) {
+                // No cwd at all is kept out too: with nothing to check, the safe
+                // answer is no. It is not remembered: the first lines may lack one.
+                Ok(cwd) if cwd.is_empty() => {
+                    private.insert(id);
+                }
+                Ok(cwd) => match privacy.root(&cwd) {
+                    Some(root) => {
+                        private.insert(id.clone());
+                        found.push((id, root));
+                    }
+                    None => readable.push((id, p)),
+                },
+                // Claude Code deleted it since the listing: archived, like any other.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => unread.push(id),
             }
         }
-        let archived = self.archived_private(&mut verdict)?;
-        let mut gone: HashSet<String> = private.clone();
-        gone.extend(archived);
-        self.store.forget(&gone)?;
-        let files: Vec<(String, PathBuf)> = files
-            .into_iter()
-            .filter(|(id, _)| !private.contains(id))
-            .collect();
+        self.remember_private(&mut privacy, &found)?;
+        self.store.forget(&private)?;
+        self.purge_private(&mut privacy)?;
+        let files = readable;
         let parse = |p: &Path| read_transcript(p, 0).map(Some);
         let append = |p: &Path, off: i64| read_transcript(p, off);
-        let report = self.store.sync(&files, &parse, true, Some(&append))?;
-        Ok(Some((report, files.len(), private.len())))
+        let mut report = self.store.sync(&files, &parse, true, Some(&append))?;
+        let on_disk = files.len() + unread.len();
+        report.failed.extend(unread);
+        let mut skipped = private.len();
+        // What was just read may have moved into a private folder half-way.
+        if report.read > 0 {
+            let moved = self.purge_private(&mut privacy)?;
+            report.indexed -= moved as i64;
+            skipped += moved;
+        }
+        Ok(Some((report, on_disk, skipped)))
     }
 
     /// Sessions for `query`, without `skip`: the session asking, whose prompt holds
@@ -578,6 +811,7 @@ impl SessionSearch {
         let mut results = Vec::new();
         let extra = usize::from(skip.is_some());
         let hits = self.ranked(query, n_results.saturating_add(extra), project)?;
+        let skipped = hits.iter().any(|h| h["doc_id"].as_str() == skip);
         for hit in hits
             .into_iter()
             .filter(|h| h["doc_id"].as_str() != skip)
@@ -613,7 +847,10 @@ impl SessionSearch {
             }
             results.push(Value::Object(r));
         }
-        let cov = coverage(synced.as_ref(), self.store.count()?);
+        let mut cov = coverage(synced.as_ref(), self.store.count()?);
+        if skipped {
+            cov["skipped_session"] = json!(skip);
+        }
         Ok(json!({"results": results, "coverage": cov}))
     }
 }
@@ -728,6 +965,10 @@ pub fn coverage(synced: Option<&(SyncReport, usize, usize)>, indexed: i64) -> Va
     cov.insert("archived".into(), json!(r.gone));
     cov.insert("read_now".into(), json!(r.read));
     cov.insert("private_skipped".into(), json!(private));
+    cov.insert(
+        "leaves_out".into(),
+        json!("subagents' own transcripts and tool output"),
+    );
     if r.failed.is_empty() {
         cov.insert("status".into(), json!("complete"));
     } else {

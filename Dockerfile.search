@@ -17,7 +17,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /solograph /usr/local/bin/solograph
 
-ENV SOLOGRAPH_SEARCH_PORT=8002
+ENV SOLOGRAPH_SEARCH_PORT=8002 SOLOGRAPH_SEARCH_HOST=0.0.0.0
 EXPOSE 8002
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \

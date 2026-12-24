@@ -134,6 +134,10 @@ fn round3_rounds_the_exact_value_like_python() {
     assert_eq!(round3(-4.2291), -4.229);
 }
 
+/// Meta a grown document keeps from its first reading: the tail of a session does
+/// not know where the session began.
+const SET_ONCE: [&str; 4] = ["project", "project_path", "branch", "started_at"];
+
 /// Bodies longer than this (bytes) get a window snippet instead of FTS5's.
 const WINDOW_SNIPPET_ABOVE: usize = 256 * 1024;
 
@@ -356,31 +360,38 @@ impl FtsStore {
         self.db.execute_batch(
             "CREATE TABLE IF NOT EXISTS solograph_redaction (version INTEGER NOT NULL)",
         )?;
-        let done: Option<i64> =
-            self.db
-                .query_row("SELECT max(version) FROM solograph_redaction", [], |r| {
+        let done = |db: &Connection| -> rusqlite::Result<bool> {
+            let v: Option<i64> =
+                db.query_row("SELECT max(version) FROM solograph_redaction", [], |r| {
                     r.get(0)
                 })?;
-        if done.unwrap_or(0) >= crate::secrets::VERSION {
+            Ok(v.unwrap_or(0) >= crate::secrets::VERSION)
+        };
+        if done(&self.db)? {
             return Ok(0);
         }
         let names: Vec<&str> = self.layout.columns.iter().map(|c| c.name()).collect();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows: Vec<(i64, Vec<String>)> = {
-            let mut stmt = tx.prepare(&format!("SELECT rowid, {} FROM fts", names.join(", ")))?;
-            stmt.query_map([], |r| {
-                let mut cols = Vec::new();
-                for i in 0..names.len() {
-                    cols.push(r.get::<_, Option<String>>(i + 1)?.unwrap_or_default());
-                }
-                Ok((r.get(0)?, cols))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-        };
+        // Asked again under the write lock: of twenty processes that opened the
+        // index after an upgrade, the first cleans it and the rest have waited.
+        if done(&tx)? {
+            return Ok(0);
+        }
+        let rowids: Vec<i64> = tx
+            .prepare("SELECT rowid FROM fts")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let one = format!("SELECT {} FROM fts WHERE rowid = ?", names.join(", "));
         let mut cleaned = 0;
-        for (rowid, cols) in rows {
+        // One row in memory at a time: the bodies together are hundreds of MB.
+        for rowid in rowids {
+            let cols: Vec<String> = tx.prepare_cached(&one)?.query_row([rowid], |r| {
+                (0..names.len())
+                    .map(|i| Ok(r.get::<_, Option<String>>(i)?.unwrap_or_default()))
+                    .collect()
+            })?;
             let red: Vec<String> = cols
                 .iter()
                 .map(|c| crate::secrets::redact(c).into_owned())
@@ -411,13 +422,25 @@ impl FtsStore {
 
     /// Remove documents outright — text included, archive or not.
     pub fn forget(&mut self, doc_ids: &HashSet<String>) -> Result<()> {
-        if doc_ids.is_empty() {
+        // Private transcripts are named on every search and are nearly never here:
+        // looked up first, so a search does not take the write lock for nothing.
+        let mut stored = Vec::new();
+        for id in doc_ids {
+            if self
+                .db
+                .prepare_cached("SELECT 1 FROM docs WHERE doc_id = ?")?
+                .exists([id])?
+            {
+                stored.push(id);
+            }
+        }
+        if stored.is_empty() {
             return Ok(());
         }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for doc_id in doc_ids {
+        for doc_id in stored {
             tx.execute(
                 "DELETE FROM fts WHERE rowid = (SELECT id FROM docs WHERE doc_id = ?)",
                 [doc_id],
@@ -428,7 +451,8 @@ impl FtsStore {
         Ok(())
     }
 
-    /// Add a parsed tail to an existing document: body appended, meta updated.
+    /// Add a parsed tail to an existing document: body appended, meta updated. What
+    /// names the document (`SET_ONCE`) stays as its beginning said, lists grow.
     fn append_tail(
         db: &Connection,
         doc_id: &str,
@@ -443,9 +467,19 @@ impl FtsStore {
         )?;
         let mut merged: Map<String, Value> =
             serde_json::from_str(meta.as_deref().unwrap_or("{}")).unwrap_or_default();
-        for (k, v) in &delta.meta {
-            if truthy(v) {
-                merged.insert(k.clone(), v.clone());
+        for (k, v) in delta.meta.iter().filter(|(_, v)| truthy(v)) {
+            match (merged.get_mut(k), v) {
+                (Some(Value::Array(have)), Value::Array(more)) => {
+                    for x in more {
+                        if !have.contains(x) {
+                            have.push(x.clone());
+                        }
+                    }
+                }
+                (Some(have), _) if SET_ONCE.contains(&k.as_str()) && truthy(have) => {}
+                _ => {
+                    merged.insert(k.clone(), v.clone());
+                }
             }
         }
         db.execute(

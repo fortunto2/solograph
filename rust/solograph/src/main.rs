@@ -13,6 +13,7 @@ mod git;
 mod hook;
 mod http;
 mod kb;
+mod mail;
 mod mcp_http;
 mod metrics;
 mod paths;
@@ -85,12 +86,15 @@ Usage:
                                          .solograph.yaml), --only the ones given; an unknown
                                          name fails
   solograph sync-sessions [--claude-dir DIR]   read new and grown transcripts into the index
+  solograph sync-sessions --release DIR  index the sessions of a folder that was private and
+                                         no longer is; without it they stay out
   solograph index-kb [--kb-path DIR]     sync the knowledge-base index now
   --db-path FILE                         the portfolio store for symbols/explain/deps/stats/
                                          shared/dupes/scan (default: SOLOGRAPH_PORTFOLIO_DB)
 
 Environment: CODEGRAPH_REGISTRY, CODEGRAPH_DB_PATH / SOLOGRAPH_PORTFOLIO_DB, CODEGRAPH_SCAN_PATH,
-KB_PATH, CLAUDE_SESSIONS_DIR, CODEGRAPH_SESSIONS_DB, SOURCES_ROOT, SOLOGRAPH_SEARCH_PORT.";
+KB_PATH, CLAUDE_SESSIONS_DIR, CODEGRAPH_SESSIONS_DB, SOURCES_ROOT, SOLOGRAPH_SEARCH_PORT,
+SOLOGRAPH_SEARCH_HOST (default 127.0.0.1; `http` has no authentication).";
 
 fn print_registry_report(r: &registry::RefreshReport, path: &Path) {
     println!("Registry saved: {}", path.display());
@@ -184,6 +188,9 @@ fn scan(a: &cli::Args) -> Result<()> {
 fn sync_sessions(a: &cli::Args) -> Result<()> {
     let root = a.path("claude-dir");
     let mut s = sessions::SessionSearch::open(None, root.as_deref())?;
+    if let Some(folder) = a.path("release") {
+        println!("{} session(s) released", s.release(&folder)?);
+    }
     match s.sync()? {
         Some((r, _, _)) => {
             println!(

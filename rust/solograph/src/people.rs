@@ -17,6 +17,29 @@ pub fn db_path() -> PathBuf {
         .unwrap_or_else(|| home().join("startups/solopreneur/6-crm/people/.graph/people.db"))
 }
 
+/// A text as its words, lowercase: "CISO, Berlin" is `ciso` and `berlin`.
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// How a query word meets a person's words: 2 a whole word or the start of one, 1 the
+/// inside of one (5 letters and more), 0 not at all. A word of three letters or fewer
+/// must be the whole word: "CTO" was every "Director".
+fn meets(raw: &str, needle: &str, hay: &[String]) -> u8 {
+    let n = raw.chars().count();
+    if hay.iter().any(|w| w == raw) || (n > 3 && hay.iter().any(|w| w.starts_with(needle))) {
+        2
+    } else if n >= 5 && hay.iter().any(|w| w.contains(needle)) {
+        1
+    } else {
+        0
+    }
+}
+
 /// What a query word must contain: its stem when the stem is a prefix of the
 /// word ("идрисова" → "идрисов", "founders" → "founder"), else the word itself
 /// ("security" stems to "secur", still a prefix; "company" to "compani", not one).
@@ -93,12 +116,13 @@ fn has_crm(conn: &Connection) -> Result<bool> {
 
 struct Hit {
     pid: i64,
-    rank: (u8, i64, i64, i64),
+    rank: (u8, u8, i64, i64, i64),
     row: Map<String, Value>,
 }
 
 /// People whose name, other names, `about`, place, companies or where he knows them from
-/// contain every word of the query (case-insensitive, stemmed). Hot, then warm, then cold;
+/// contain every word of the query (case-insensitive, stemmed). Those who have each as a
+/// word or its start come before those with one inside a word; then hot, warm, cold;
 /// within each, most identities and mail, then the most recent.
 pub fn search(db: &Path, q: &Query) -> Result<Vec<Value>> {
     if !db.exists() {
@@ -112,7 +136,13 @@ pub fn search(db: &Path, q: &Query) -> Result<Vec<Value>> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let crm = has_crm(&conn)?;
-    let needles: Vec<String> = q.text.split_whitespace().map(needle).collect();
+    let needles: Vec<(String, String)> = words(q.text)
+        .into_iter()
+        .map(|w| {
+            let n = needle(&w);
+            (w, n)
+        })
+        .collect();
     let source = q.source.map(str::to_lowercase);
     let counts: HashMap<i64, i64> = text_by_pid(
         &conn,
@@ -156,19 +186,22 @@ pub fn search(db: &Path, q: &Query) -> Result<Vec<Value>> {
         let pid: i64 = r.get(0)?;
         let text = |i: usize| -> rusqlite::Result<Option<String>> { r.get(i) };
         let (name, about, place) = (text(2)?, text(9)?, text(13)?);
-        let hay = [
-            name.as_deref(),
-            text(3)?.as_deref(),
-            about.as_deref(),
-            place.as_deref(),
-            origins.get(&pid).map(String::as_str),
-            orgs.get(&pid).map(String::as_str),
-            keys.get(&pid).map(String::as_str),
-        ]
-        .map(Option::unwrap_or_default)
-        .join(" ")
-        .to_lowercase();
-        if !needles.iter().all(|w| hay.contains(w.as_str())) {
+        let hay = words(
+            &[
+                name.as_deref(),
+                text(3)?.as_deref(),
+                about.as_deref(),
+                place.as_deref(),
+                origins.get(&pid).map(String::as_str),
+                orgs.get(&pid).map(String::as_str),
+                keys.get(&pid).map(String::as_str),
+            ]
+            .map(Option::unwrap_or_default)
+            .join(" "),
+        );
+        let fit = needles.iter().map(|(w, n)| meets(w, n, &hay)).min();
+        let fit = fit.unwrap_or(2);
+        if fit == 0 {
             continue;
         }
         let warmth = text(10)?;
@@ -206,6 +239,7 @@ pub fn search(db: &Path, q: &Query) -> Result<Vec<Value>> {
             row.insert("comms".into(), json_col(text(15)?));
         }
         let rank = (
+            fit,
             warm_rank(warmth.as_deref()),
             counts.get(&pid).copied().unwrap_or(0),
             mail,
@@ -411,5 +445,32 @@ mod tests {
         assert_eq!(bob[0]["comms"]["address"], "ты");
         assert_eq!(bob[0]["orgs"][0]["name"], "Wallarm");
         assert!(q("paris", None).is_empty());
+    }
+
+    #[test]
+    fn a_short_word_is_a_whole_word_and_punctuation_is_none() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("people.db");
+        fixture(&db);
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO person VALUES
+                   (4, 'dir', 'Dana Dir', '[]', '[\"linkedin\"]', 9, 1760000000, NULL, NULL, NULL, 'Director of sales'),
+                   (5, 'cto', 'Carl Cee', '[]', '[\"linkedin\"]', 0, 1, NULL, NULL, NULL, 'CTO/co-founder, cybersecurity');",
+            )
+            .unwrap();
+        assert_eq!(names(&find(&db, "CTO", 10, None).unwrap()), ["Carl Cee"]);
+        // "sales" only starts with it.
+        assert!(names(&find(&db, "sal", 10, None).unwrap()).is_empty());
+        assert_eq!(
+            names(&find(&db, "CISO, Berlin", 10, None).unwrap()),
+            ["Ivan Petrov"]
+        );
+        // "security" inside "cybersecurity" is found, after those who have the word.
+        assert_eq!(
+            names(&find(&db, "security", 10, None).unwrap()),
+            ["Ivan Petrov", "Bob Stone", "Carl Cee"]
+        );
     }
 }

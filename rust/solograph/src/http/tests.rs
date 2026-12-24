@@ -87,3 +87,10 @@ fn sources_and_health_count_documents() {
         (200, json!({"status": "ok", "total": 2, "sources": 1}))
     );
 }
+
+#[test]
+fn it_listens_on_this_machine_only_unless_told_otherwise() {
+    assert_eq!(super::host(None), "127.0.0.1");
+    assert_eq!(super::host(Some(String::new())), "127.0.0.1");
+    assert_eq!(super::host(Some("0.0.0.0".into())), "0.0.0.0");
+}

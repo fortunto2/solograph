@@ -172,7 +172,8 @@ fn a_new_page_is_found_without_a_rebuild_step() {
 #[test]
 fn a_kb_without_a_wiki_is_silent() {
     let t = tempfile::tempdir().unwrap();
-    let mut kb = KnowledgeBase::open(&t.path().join("nope"), Some(&t.path().join("db"))).unwrap();
+    std::fs::create_dir(t.path().join("empty")).unwrap();
+    let mut kb = KnowledgeBase::open(&t.path().join("empty"), Some(&t.path().join("db"))).unwrap();
     let out = hint(
         &mut kb,
         "что там с laya на маке?",

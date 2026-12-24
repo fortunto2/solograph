@@ -220,7 +220,7 @@ fn sessions(a: &Args) -> Result<()> {
         &a.words(0, "query")?,
         a.num("limit", 5)?,
         a.val("project"),
-        crate::sessions::calling_session().as_deref(),
+        crate::sessions::calling_session(false).as_deref(),
     )?;
     if a.json() {
         println!("{}", pretty(&out));

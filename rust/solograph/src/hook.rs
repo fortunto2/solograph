@@ -75,6 +75,17 @@ pub fn project_for(p: &Portfolio, cwd: &Path) -> Result<Option<String>> {
     Ok(best.map(|(_, n)| n))
 }
 
+/// The checkout a git worktree was made from, with `cwd`'s place inside it. A
+/// worktree's `.git` is a file naming `<checkout>/.git/worktrees/<name>`; a
+/// submodule's names `.git/modules/` and is a project of its own.
+fn main_checkout(cwd: &Path) -> Option<PathBuf> {
+    let root = cwd.ancestors().find(|p| p.join(".git").exists())?;
+    let text = std::fs::read_to_string(root.join(".git")).ok()?;
+    let dir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    let (main, _) = dir.split_once("/.git/worktrees/")?;
+    Some(Path::new(main).join(cwd.strip_prefix(root).ok()?))
+}
+
 fn cell(r: &Value, i: usize) -> String {
     r[i].as_str().map_or_else(|| r[i].to_string(), String::from)
 }
@@ -171,8 +182,17 @@ pub fn map_for(
         return Ok(None);
     }
     let p = Portfolio::open(db)?;
-    let Some(name) = project_for(&p, cwd)? else {
-        return Ok(None);
+    let (name, main) = match project_for(&p, cwd)? {
+        Some(n) => (n, None),
+        None => {
+            let Some(main) = main_checkout(cwd) else {
+                return Ok(None);
+            };
+            let Some(n) = project_for(&p, &main)? else {
+                return Ok(None);
+            };
+            (n, Some(main))
+        }
     };
     let Ok(v) = p.explain(&name)? else {
         return Ok(None);
@@ -180,7 +200,14 @@ pub fn map_for(
     if !first_time(state, session, &name) {
         return Ok(None);
     }
-    Ok(Some(map_text(&v)))
+    let mut text = map_text(&v);
+    if let Some(main) = main {
+        text.push_str(&format!(
+            "\nYou are in a git worktree: the map describes the main checkout, {}.",
+            main.display()
+        ));
+    }
+    Ok(Some(text))
 }
 
 pub fn output(event: &str, parts: &[String]) -> Option<Value> {
@@ -235,5 +262,38 @@ mod tests {
         assert!(output("UserPromptSubmit", &[String::new()]).is_none());
         let o = output("SessionStart", &["map".into()]).unwrap();
         assert_eq!(o["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    }
+
+    #[test]
+    fn a_worktree_has_the_map_of_its_checkout_and_a_submodule_does_not() {
+        let t = tempfile::tempdir().unwrap();
+        let (main, wt, sub) = (
+            t.path().join("app"),
+            t.path().join("wt"),
+            t.path().join("sub"),
+        );
+        for d in [&main, &wt.join("src"), &sub] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let link = |kind: &str| format!("gitdir: {}/.git/{kind}/x\n", main.display());
+        std::fs::write(wt.join(".git"), link("worktrees")).unwrap();
+        std::fs::write(sub.join(".git"), link("modules")).unwrap();
+        assert_eq!(main_checkout(&wt.join("src")), Some(main.join("src")));
+        assert_eq!(main_checkout(&sub), None);
+
+        let db = t.path().join("portfolio.db");
+        let p = Portfolio::open(Some(&db)).unwrap();
+        p.db.execute(
+            "INSERT INTO projects(name, path) VALUES ('app', ?1)",
+            [main.to_string_lossy()],
+        )
+        .unwrap();
+        let map = map_for(Some(&db), &wt, "SessionStart", "", "s", t.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            map.contains(" app:") && map.contains("git worktree"),
+            "{map}"
+        );
     }
 }

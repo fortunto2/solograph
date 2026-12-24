@@ -32,4 +32,3 @@ owned = []
 maps = ["CLAUDE.md"]   # a path the map names has to be there
 
 [repo.long]   # modules over the line limit today: debt that may not grow
-"rust/solograph/src/server.rs" = 1176

@@ -233,3 +233,48 @@ fn concurrent_syncs_wait_for_each_other_instead_of_failing() {
         .unwrap();
     assert_eq!(n, (workers * 40) as i64);
 }
+
+#[test]
+fn an_index_cleaned_by_another_process_is_not_cleaned_again() {
+    let (_t, _dir, mut store) = setup();
+    store.redact_existing().unwrap();
+    let path = store.path.clone();
+    let hold = rusqlite::Connection::open(&path).unwrap();
+    hold.execute_batch("DELETE FROM solograph_redaction; BEGIN IMMEDIATE;")
+        .unwrap();
+    // The second process sees the old version, then waits for the write lock.
+    let second = std::thread::spawn(move || {
+        let mut s = FtsStore::open(&path).unwrap();
+        s.db.execute_batch(
+            "CREATE TEMP TABLE writes(n); \
+             CREATE TEMP TRIGGER w AFTER DELETE ON main.solograph_redaction \
+             BEGIN INSERT INTO writes VALUES (1); END;",
+        )
+        .unwrap();
+        s.redact_existing().unwrap();
+        s.db.query_row("SELECT count(*) FROM writes", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    hold.execute(
+        "INSERT INTO solograph_redaction (version) VALUES (?1)",
+        [crate::secrets::VERSION],
+    )
+    .unwrap();
+    hold.execute_batch("COMMIT").unwrap();
+    assert_eq!(second.join().unwrap(), 0);
+}
+
+#[test]
+fn forgetting_what_is_not_stored_takes_no_write_lock() {
+    let (_t, _dir, mut store) = setup();
+    let hold = rusqlite::Connection::open(&store.path).unwrap();
+    hold.execute_batch("BEGIN IMMEDIATE").unwrap();
+    store
+        .db
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    store
+        .forget(&["nobody".to_string()].into_iter().collect())
+        .unwrap();
+}

@@ -36,7 +36,13 @@ fn hidden_directories_are_not_the_knowledge_base() {
     let t = tempfile::tempdir().unwrap();
     let root = kb_root(t.path());
     let mut found = Vec::new();
-    walk(&root, &root, &super::Config::default(), &mut found);
+    walk(
+        &root,
+        &root,
+        &super::Config::default(),
+        &mut found,
+        &mut Vec::new(),
+    );
     let mut names: Vec<String> = found.into_iter().map(|(k, _)| k).collect();
     names.sort();
     assert_eq!(names, ["wiki/solograph.md", "wiki/visa.md"]);
@@ -232,7 +238,13 @@ fn a_folder_marked_private_is_not_read_into_a_kb_above_it() {
     std::fs::write(personal.join(".solograph-private"), "").unwrap();
     std::fs::write(personal.join("family.md"), "# Family\n\nprivate notes").unwrap();
     let mut found = Vec::new();
-    walk(&root, &root, &super::Config::default(), &mut found);
+    walk(
+        &root,
+        &root,
+        &super::Config::default(),
+        &mut found,
+        &mut Vec::new(),
+    );
     assert!(
         found.iter().all(|(id, _)| !id.starts_with("personal/")),
         "{found:?}"
@@ -297,4 +309,39 @@ fn an_unscoped_search_keeps_a_lane_for_the_wiki() {
         notes >= 3,
         "the notes outside the wiki keep their places: {files:?}"
     );
+}
+
+#[test]
+fn a_root_that_is_not_there_is_an_error_and_is_not_created() {
+    let t = tempfile::tempdir().unwrap();
+    let gone = t.path().join("moved");
+    assert!(KnowledgeBase::open(&gone, None).is_err());
+    assert!(!gone.exists());
+    // Gone under a running server: the index keeps what it had.
+    let root = t.path().join("kb");
+    std::fs::create_dir_all(root.join("wiki")).unwrap();
+    std::fs::write(root.join("wiki/a.md"), "# Zork\n\nengine").unwrap();
+    let mut k = KnowledgeBase::open(&root, Some(&t.path().join("db"))).unwrap();
+    assert_eq!(k.search("zork", 5, None, false, None).unwrap().len(), 1);
+    std::fs::rename(&root, t.path().join("away")).unwrap();
+    assert!(k.search("zork", 5, None, false, None).is_err());
+    assert_eq!(k.store.count().unwrap(), 1);
+}
+
+#[test]
+fn an_unreadable_folder_keeps_its_pages_and_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("kb");
+    let notes = root.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("a.md"), "# Zork\n\nengine").unwrap();
+    let mut k = KnowledgeBase::open(&root, Some(&t.path().join("db"))).unwrap();
+    k.sync().unwrap();
+    assert!(k.unread.is_empty());
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hits = k.search("zork", 5, None, false, None);
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(hits.unwrap().len(), 1);
+    assert_eq!(k.unread, ["notes/"]);
 }

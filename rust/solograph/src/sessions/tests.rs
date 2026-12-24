@@ -690,3 +690,167 @@ fn a_session_prefix_is_literal_not_a_pattern() {
     assert!(s.read("a_c", "векторы", 3).unwrap()["error"].is_string());
     assert_eq!(s.read("abc", "векторы", 3).unwrap()["session_id"], "abc123");
 }
+
+fn say(text: &str) -> Value {
+    json!({"type": "user", "cwd": "/w/proj", "message": {"content": text}})
+}
+
+fn write_lines(tmp: &Path, id: &str, lines: &[Value]) -> PathBuf {
+    let path = proj(tmp).join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, lines.iter().map(line).collect::<String>()).unwrap();
+    path
+}
+
+#[test]
+fn a_prompt_that_opens_with_a_paste_or_a_tag_is_found() {
+    let t = tempfile::tempdir().unwrap();
+    write_lines(
+        t.path(),
+        "s1",
+        &[
+            say("<pasted_content id=\"x\">ffmpeg log</pasted_content> why does the export fail"),
+            say("<div> collapses in safari"),
+            say("<system-reminder>ambient zebra</system-reminder>\ncheck the invoices"),
+            say("<task-notification>walrus finished</task-notification>"),
+            json!({"type": "user", "toolUseResult": {"stdout": "giraffe"}, "message": {"content": [{"type": "tool_result", "content": "giraffe"}]}}),
+        ],
+    );
+    let mut s = search(t.path());
+    for q in ["export fail", "ffmpeg", "safari", "invoices"] {
+        assert_eq!(ids(&s.search(q, 5, None, None).unwrap()), ["s1"], "{q}");
+    }
+    for q in ["zebra", "walrus", "giraffe"] {
+        assert!(ids(&s.search(q, 5, None, None).unwrap()).is_empty(), "{q}");
+    }
+    let out = s.search("export", 5, None, None).unwrap();
+    assert_eq!(
+        out["results"][0]["title"],
+        "ffmpeg log why does the export fail"
+    );
+}
+
+#[test]
+fn an_answer_given_in_the_question_dialog_is_found() {
+    let t = tempfile::tempdir().unwrap();
+    write_lines(
+        t.path(),
+        "s1",
+        &[
+            say("pick a store"),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]},
+                "toolUseResult": {"questions": [{"question": "Which database?"}],
+                    "answers": {"Which database?": "Postgres"},
+                    "annotations": {"Which database?": {"notes": "because of pgvector"}}}}),
+        ],
+    );
+    let mut s = search(t.path());
+    for q in ["postgres", "which database", "pgvector"] {
+        assert_eq!(ids(&s.search(q, 5, None, None).unwrap()), ["s1"], "{q}");
+    }
+}
+
+#[test]
+fn a_private_verdict_outlives_its_folder_until_released() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let cwd = home.join("personal/family");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let marker = home.join("personal/.solograph-private");
+    std::fs::write(&marker, "").unwrap();
+    transcript_in(t.path(), "s1", &cwd, "семейная история");
+    let mut s = search(t.path());
+    assert!(ids(&s.search("семейная", 5, None, None).unwrap()).is_empty());
+    // Moved away, with a session of the same folder nobody had judged yet.
+    std::fs::rename(home.join("personal"), home.join("elsewhere")).unwrap();
+    transcript_in(t.path(), "s2", &cwd, "семейная история");
+    let out = search(t.path()).search("семейная", 5, None, None).unwrap();
+    assert!(ids(&out).is_empty(), "{out}");
+    // Back and unmarked is not enough; released is.
+    std::fs::rename(home.join("elsewhere"), home.join("personal")).unwrap();
+    assert!(s.release(&home.join("personal")).is_err());
+    std::fs::remove_file(&marker).unwrap();
+    assert!(ids(&s.search("семейная", 5, None, None).unwrap()).is_empty());
+    assert_eq!(s.release(&home.join("personal")).unwrap(), 2);
+    assert_eq!(ids(&s.search("семейная", 5, None, None).unwrap()).len(), 2);
+}
+
+#[test]
+fn a_session_that_moves_into_a_private_folder_leaves_the_index() {
+    let t = tempfile::tempdir().unwrap();
+    let private = t.path().join("home/personal");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join(".solograph-private"), "").unwrap();
+    let path = write_lines(t.path(), "s1", &[say("начали с рабочего")]);
+    let mut s = search(t.path());
+    assert_eq!(ids(&s.search("рабочего", 5, None, None).unwrap()), ["s1"]);
+    // The move shows on a tool result, a line that is never parsed.
+    append(
+        &path,
+        &line(
+            &json!({"type": "user", "toolUseResult": {}, "message": {"content": []}, "cwd": private}),
+        ),
+    );
+    append(&path, &line(&say("семейная история")));
+    for q in ["семейная", "рабочего"] {
+        let out = s.search(q, 5, None, None).unwrap();
+        assert!(ids(&out).is_empty(), "{out}");
+        assert_eq!(out["coverage"]["indexed"], 0);
+        assert_eq!(out["coverage"]["private_skipped"], 1);
+    }
+}
+
+#[test]
+fn a_transcript_that_will_not_open_keeps_its_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let path = write_lines(t.path(), "s1", &[say("решили оставить FTS5")]);
+    ids(&search(t.path()).search("fts5", 5, None, None).unwrap());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A new process: nothing about the file is cached.
+    let out = search(t.path()).search("fts5", 5, None, None).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(ids(&out), ["s1"]);
+    assert_eq!(out["coverage"]["status"], "partial");
+    assert_eq!(out["coverage"]["failed"], json!(["s1"]));
+}
+
+#[test]
+fn a_grown_session_keeps_its_project_and_a_damaged_one_is_repaired() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path().join("w/video-analyzer");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let path = transcript_in(t.path(), "s1", &cwd, "montage profile");
+    let project = |s: &mut SessionSearch| {
+        s.search("montage", 5, None, None).unwrap()["results"][0]["project"].clone()
+    };
+    let mut s = search(t.path());
+    assert_eq!(project(&mut s), "video-analyzer");
+    append(
+        &path,
+        &line(
+            &json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "tail without a folder"}]}}),
+        ),
+    );
+    assert_eq!(project(&mut s), "video-analyzer");
+    s.store
+        .db
+        .execute_batch("UPDATE docs SET meta = json_set(meta, '$.project', 'analyzer')")
+        .unwrap();
+    assert_eq!(project(&mut search(t.path())), "video-analyzer");
+}
+
+#[test]
+fn an_index_from_an_older_reader_reads_live_transcripts_again() {
+    let t = tempfile::tempdir().unwrap();
+    write_lines(t.path(), "s1", &[say("<div> collapses in safari")]);
+    let mut s = search(t.path());
+    s.search("safari", 5, None, None).unwrap();
+    s.store
+        .db
+        .execute_batch("UPDATE fts SET body = 'lost', title = ''; PRAGMA user_version = 1")
+        .unwrap();
+    assert!(ids(&s.search("safari", 5, None, None).unwrap()).is_empty());
+    let out = search(t.path()).search("safari", 5, None, None).unwrap();
+    assert_eq!(ids(&out), ["s1"]);
+}

@@ -22,11 +22,26 @@ fn open(path: &Path) -> Result<Connection> {
     )?)
 }
 
-/// When each source was last read: every answer carries it, so a stale source looks stale, not quiet.
+/// Each source: when its file was last read (`read_at`) and the day of its newest value
+/// (`newest`). A file re-read hourly looks fresh however old its numbers are, so the daily
+/// loop is `stale` when its newest day is over two days back.
 fn freshness(db: &Connection) -> Result<Value> {
-    let mut st = db.prepare("SELECT source, at, rows FROM ingests ORDER BY source")?;
+    let mut st = db.prepare(
+        "SELECT source, at, rows, CASE source
+             WHEN 'loop' THEN (SELECT max(day) FROM metrics)
+             WHEN 'youtube' THEN (SELECT max(at) FROM yt_readings) END,
+           source = 'loop' AND julianday(date(at)) - julianday((SELECT max(day) FROM metrics)) > 2
+         FROM ingests ORDER BY source",
+    )?;
     let rows = st.query_map([], |r| {
-        Ok(json!({"source": r.get::<_, String>(0)?, "read_at": r.get::<_, String>(1)?, "rows": r.get::<_, i64>(2)?}))
+        let mut o = json!({"source": r.get::<_, String>(0)?, "read_at": r.get::<_, String>(1)?, "rows": r.get::<_, i64>(2)?});
+        if let Some(newest) = r.get::<_, Option<String>>(3)? {
+            o["newest"] = json!(newest);
+        }
+        if r.get::<_, Option<bool>>(4)? == Some(true) {
+            o["stale"] = json!(true);
+        }
+        Ok(o)
     })?;
     Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
 }
@@ -140,10 +155,31 @@ pub fn digest(
         }
     }
     moved.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let matched = moved.len();
+    let moved: Vec<Value> = moved.into_iter().map(|m| m.1).take(60).collect();
     Ok(
-        json!({"day": day, "baseline_days": baseline_days, "moved": moved.into_iter().map(|m| m.1).take(60).collect::<Vec<_>>(),
-        "sources": freshness(&db)?}),
+        json!({"day": day, "baseline_days": baseline_days, "matched": matched, "shown": moved.len(), "moved": moved,
+        "missing": missing(&db, baseline_days, product)?, "sources": freshness(&db)?}),
     )
+}
+
+/// Metrics with a value in the baseline days and none on the latest day, by family and
+/// product: what went silent, which the moves above cannot show. Campaigns end by design.
+fn missing(db: &Connection, baseline_days: usize, product: Option<&str>) -> Result<Vec<Value>> {
+    let mut st = db.prepare(
+        "WITH last AS (SELECT max(day) d FROM metrics),
+         gone AS (SELECT metric, family, product, max(day) seen FROM metrics, last
+                  WHERE day >= date(last.d, '-' || ?1 || ' days') AND value IS NOT NULL
+                    AND metric NOT LIKE 'campaign.%' AND (?2 IS NULL OR product = ?2)
+                  GROUP BY metric HAVING max(day) < (SELECT d FROM last))
+         SELECT family, product, count(*), max(seen), min(metric) FROM gone
+         GROUP BY family, product ORDER BY count(*) DESC, 1, 2",
+    )?;
+    let rows = st.query_map(params![baseline_days as i64, product], |r| {
+        Ok(json!({"family": r.get::<_, Option<String>>(0)?, "product": r.get::<_, Option<String>>(1)?,
+            "metrics": r.get::<_, i64>(2)?, "last_seen": r.get::<_, String>(3)?, "example": r.get::<_, String>(4)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Hypotheses with the current value of their metric against the baseline.
@@ -153,7 +189,7 @@ pub fn hypotheses(path: &Path, status: &str, product: Option<&str>) -> Result<Va
     let mut st = db.prepare(
         "SELECT h.id, h.product, h.metric, h.direction, h.baseline, h.deadline, h.claim, h.status, h.closed, h.result,
                 (SELECT value FROM metrics m WHERE m.metric = h.metric ORDER BY day DESC LIMIT 1),
-                (SELECT max(day) FROM metrics)
+                (SELECT max(day) FROM metrics m WHERE m.metric = h.metric)
          FROM hypotheses h
          WHERE (?1 = 'all' OR h.status = 'open') AND (?2 IS NULL OR h.product = ?2)
            AND (?1 != 'due' OR h.deadline <= (SELECT max(day) FROM metrics))
@@ -176,15 +212,22 @@ pub fn hypotheses(path: &Path, status: &str, product: Option<&str>) -> Result<Va
 
 /// The latest reading of every video published in the last `days`, views/hour between its last
 /// two readings, and yt_watch's verdict for a short at 24 h: HIT ≥1000, ok ≥300, flat.
-pub fn youtube_fresh(path: &Path, days: usize) -> Result<Value> {
+/// Published means by now: the watcher stops reading a video at four days, and the age it
+/// wrote then kept every video "fresh" for good.
+pub fn youtube_fresh(
+    path: &Path,
+    days: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Value> {
     let db = open(path)?;
     let mut st = db.prepare(
         "WITH r AS (SELECT *, row_number() OVER (PARTITION BY video_id ORDER BY at DESC) k FROM yt_readings)
-         SELECT a.video_id, a.channel, a.title, a.short, a.age_h, a.views, a.likes, a.comments, a.at, b.views, b.age_h
+         SELECT a.video_id, a.channel, a.title, a.short, a.age_h, a.views, a.likes, a.comments, a.at, b.views, b.age_h,
+                round(a.age_h + (julianday(?2) - julianday(a.at)) * 24, 1)
          FROM r a LEFT JOIN r b ON b.video_id = a.video_id AND b.k = 2
-         WHERE a.k = 1 AND a.age_h <= ?1 * 24 ORDER BY a.short DESC, a.views DESC",
+         WHERE a.k = 1 AND a.age_h + (julianday(?2) - julianday(a.at)) * 24 <= ?1 * 24 ORDER BY a.short DESC, a.views DESC",
     )?;
-    let rows = st.query_map(params![days as i64], |r| {
+    let rows = st.query_map(params![days as i64, now.to_rfc3339()], |r| {
         let (short, age, views): (bool, f64, i64) = (r.get(3)?, r.get(4)?, r.get(5)?);
         let prev: (Option<i64>, Option<f64>) = (r.get(9)?, r.get(10)?);
         let per_hour = match prev {
@@ -192,11 +235,24 @@ pub fn youtube_fresh(path: &Path, days: usize) -> Result<Value> {
             _ if age > 0.5 => Some(views as f64 / age),
             _ => None,
         };
-        let verdict = if !short { "long" } else if age < 24.0 { "early" } else if views >= 1000 { "HIT" } else if views >= 300 { "ok" } else { "flat" };
-        Ok(json!({"id": r.get::<_, String>(0)?, "channel": r.get::<_, Option<String>>(1)?,
+        let verdict = if !short {
+            "long"
+        } else if age < 24.0 {
+            "early"
+        } else if views >= 1000 {
+            "HIT"
+        } else if views >= 300 {
+            "ok"
+        } else {
+            "flat"
+        };
+        Ok(
+            json!({"id": r.get::<_, String>(0)?, "channel": r.get::<_, Option<String>>(1)?,
             "title": r.get::<_, Option<String>>(2)?, "verdict": verdict, "views": views,
-            "views_per_hour": per_hour.map(|x| x.round()), "age_h": age, "likes": r.get::<_, Option<i64>>(6)?,
-            "comments": r.get::<_, Option<i64>>(7)?, "read_at": r.get::<_, String>(8)?}))
+            "views_per_hour": per_hour.map(|x| x.round()), "age_h": age,
+            "age_now_h": r.get::<_, Option<f64>>(11)?, "likes": r.get::<_, Option<i64>>(6)?,
+            "comments": r.get::<_, Option<i64>>(7)?, "read_at": r.get::<_, String>(8)?}),
+        )
     })?;
     Ok(json!({"videos": rows.collect::<rusqlite::Result<Vec<_>>>()?, "sources": freshness(&db)?}))
 }
@@ -295,7 +351,7 @@ mod tests {
     #[test]
     fn youtube_fresh_judges_shorts_at_24h_and_measures_speed() {
         let t = tempfile::tempdir().unwrap();
-        let v = youtube_fresh(&fixture(t.path()), 4).unwrap();
+        let v = youtube_fresh(&fixture(t.path()), 4, at("2026-12-06T10:00:00Z")).unwrap();
         let vids = v["videos"].as_array().unwrap();
         let by = |id: &str| vids.iter().find(|x| x["id"] == id).cloned();
         assert_eq!(by("a").unwrap()["verdict"], "HIT");
@@ -303,5 +359,55 @@ mod tests {
         assert_eq!(by("b").unwrap()["verdict"], "flat");
         assert_eq!(by("c").unwrap()["verdict"], "long");
         assert!(by("old").is_none(), "older than the window");
+    }
+
+    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_video_last_read_days_ago_is_as_old_as_it_is_now() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(t.path());
+        // Read at 24, 30 and 5 h of age on 6 December.
+        let v = youtube_fresh(&p, 4, at("2026-12-07T10:00:00Z")).unwrap();
+        assert_eq!(v["videos"].as_array().unwrap().len(), 3);
+        assert_eq!(v["videos"][0]["age_now_h"].as_f64(), Some(48.0));
+        let v = youtube_fresh(&p, 4, at("2026-12-16T10:00:00Z")).unwrap();
+        assert_eq!(v["videos"], json!([]));
+    }
+
+    #[test]
+    fn what_stopped_reporting_and_old_numbers_are_said() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(t.path());
+        Connection::open(&p)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO metrics VALUES ('store.l2f.installs','l2f','store','2026-12-02',5,'loop'),
+                   ('campaign.x.clicks','x','campaign','2026-12-02',5,'loop');
+                 INSERT INTO hypotheses VALUES ('h4','2026-11-27','l2f','store.l2f.installs','up',1,'2026-12-09','s',0,0,'open',NULL,NULL,'{}');",
+            )
+            .unwrap();
+        let v = digest(&p, 7, 0.3, 2.0, None).unwrap();
+        assert_eq!((&v["matched"], &v["shown"]), (&json!(1), &json!(1)));
+        assert_eq!(
+            v["missing"],
+            json!([{"family": "store", "product": "l2f", "metrics": 1, "last_seen": "2026-12-02",
+                    "example": "store.l2f.installs"}])
+        );
+        // The file was read on the 6th, its newest day is the 3rd.
+        assert_eq!(
+            (&v["sources"][0]["newest"], &v["sources"][0]["stale"]),
+            (&json!("2026-12-03"), &json!(true))
+        );
+        let h = hypotheses(&p, "open", None).unwrap();
+        let h4 = h["hypotheses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "h4")
+            .unwrap();
+        assert_eq!(h4["as_of"], "2026-12-02");
     }
 }

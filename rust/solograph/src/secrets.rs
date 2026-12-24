@@ -11,32 +11,31 @@
 //! masks secrets in tool output and adapted them from ScreenShield's leak
 //! detectors: the same rules, names and placeholder filter, so what the guard
 //! would hide never sits in an index. One addition: `password: <value>`, under
-//! the same filter (5 in the session index). A token is replaced whole; an
-//! assignment keeps its name, so `OPENAI_API_KEY=` is still found and only the
+//! the same filter (5 in the session index). Since version 2 also a JSON-quoted
+//! name (`"password": "…"`), a lowercase or camelCase one (`client_secret`,
+//! `apiKey`) and a Bearer header, the last two only with a digit in the value. A
+//! token is replaced whole; an assignment keeps its name, so `OPENAI_API_KEY=` is still found and only the
 //! value is gone. The marker is lowercase on purpose: the guard refuses to write
 //! `[REDACTED:` markers into files, and code that handles them has to.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 /// Bump when the rules change: indexes cleaned under an older version are
 /// cleaned again on open.
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 const TOKEN_RULES: &[(&str, &str)] = &[
-    (
-        "private-key-block",
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
-    ),
-    ("anthropic-key", r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
-    ("openai-key", r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}"),
     ("aws-access-key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     (
         "github-token",
         r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})",
     ),
+    ("anthropic-key", r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
+    ("openai-key", r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}"),
     ("stripe-live-key", r"\b[sr]k_live_[0-9a-zA-Z]{20,}"),
     ("slack-token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}"),
     ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}"),
@@ -48,11 +47,12 @@ const TOKEN_RULES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Assignments: (rule, pattern with the value as group `v`).
+/// Assignments: (rule, pattern with the value as group `v`). The name may be
+/// quoted, with the quote escaped, as in JSON and in JSON inside a string.
 const VALUE_RULES: &[(&str, &str)] = &[
     (
         "env-secret",
-        r#"\b[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|APIKEY|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[:=]\s*["']?(?P<v>[^\s"'`,;)\[]{12,})"#,
+        r#"\b[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|APIKEY|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?P<v>[^\s"'`,;)\[]{12,})"#,
     ),
     (
         "dsn-password",
@@ -60,7 +60,15 @@ const VALUE_RULES: &[(&str, &str)] = &[
     ),
     (
         "password",
-        r#"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*["']?(?P<v>[^\s"'`,;)\[]{8,})"#,
+        r#"(?i)\b[a-z0-9_-]*(?:password|passwd|pwd)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?P<v>[^\s"'`,;)\[]{8,})"#,
+    ),
+    (
+        "named-secret",
+        r#"(?i)\b[a-z0-9_-]*(?:secret|token|api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?P<v>[a-z0-9_.~+/=-]{12,})"#,
+    ),
+    (
+        "bearer-token",
+        r"(?i)\bbearer\s+(?P<v>[a-z0-9_.~+/-]{16,}=*)",
     ),
 ];
 
@@ -104,9 +112,65 @@ fn looks_secret(v: &str) -> bool {
     classes.iter().filter(|x| **x).count() >= 2
 }
 
-/// Every (rule, secret) in `text`, as secret_guard's find() reports them.
-fn find(text: &str) -> Vec<(&'static str, String)> {
-    let mut out: Vec<(&'static str, String)> = Vec::new();
+static KEY_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}").expect("static regex"));
+static KEY_FOOTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-{5}END [A-Z ]*PRIVATE KEY-{5}").expect("static regex"));
+/// The body of a key cut off before its END line: header fields and long base64
+/// runs, with what separates them in a file, a JSON string or a quoted mail, and
+/// the last short run.
+static KEY_BODY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(?:(?:\s|\\[rn]|["'>+,])*(?:(?:Proc-Type|DEK-Info): [^\n\\]*|[A-Za-z0-9+/=]{24,}))+(?:(?:\s|\\[rn])*[A-Za-z0-9+/=]+)?"#,
+    )
+    .expect("static regex")
+});
+/// A 16384-bit RSA key is 12 KB of base64; an END line further off is another key's.
+const KEY_SPAN: usize = 16 * 1024;
+
+/// Private keys: header to END line. A header alone, a sentence about the format or
+/// a cut paste, takes only the key text right after it: the rule used to run to the
+/// end of the document and took the rest of the session with it.
+fn key_blocks(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let headers: Vec<_> = KEY_HEADER.find_iter(text).collect();
+    for (i, h) in headers.iter().enumerate() {
+        // A key's END line comes before the next key's header.
+        let next = headers.get(i + 1).map_or(text.len(), |n| n.start());
+        let rest = &text[h.end()..next];
+        let len = KEY_FOOTER
+            .find(rest)
+            .filter(|f| f.start() <= KEY_SPAN)
+            .or_else(|| KEY_BODY.find(rest))
+            .map_or(0, |m| m.end());
+        out.push(h.start()..h.end() + len);
+    }
+    out
+}
+
+/// Long and mixed enough to be nothing but this secret wherever it stands. A short
+/// password (`postgres`, `pass`) is also a word, and is hidden only in its place.
+fn unmistakable(v: &str) -> bool {
+    v.len() >= 12 && looks_secret(v) && DIGIT.is_match(v)
+}
+
+/// Every occurrence of `v` that is not part of a longer word.
+fn occurrences<'a>(text: &'a str, v: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(v)
+        .map(|(at, m)| at..at + m.len())
+        .filter(move |r| {
+            !text[..r.start].chars().next_back().is_some_and(word)
+                && !text[r.end..].chars().next().is_some_and(word)
+        })
+}
+
+/// Every (rule, place) of a secret in `text`.
+fn find(text: &str) -> Vec<(&'static str, Range<usize>)> {
+    let mut out: Vec<(&'static str, Range<usize>)> = key_blocks(text)
+        .into_iter()
+        .map(|r| ("private-key-block", r))
+        .collect();
     for r in TOKENS.iter() {
         for m in r.re.find_iter(text) {
             let v = m.as_str();
@@ -116,38 +180,62 @@ fn find(text: &str) -> Vec<(&'static str, String)> {
             if matches!(r.name, "openai-key" | "jwt") && !DIGIT.is_match(v) {
                 continue;
             }
-            out.push((r.name, v.to_string()));
+            out.push((r.name, m.range()));
         }
     }
     for r in VALUES.iter() {
         for c in r.re.captures_iter(text) {
-            let v = c.name("v").map_or("", |m| m.as_str());
-            let keep = if r.name == "dsn-password" {
-                !PLACEHOLDER.is_match(v)
-            } else {
-                looks_secret(v)
+            let Some(m) = c.name("v") else { continue };
+            // In JSON inside a string the closing quote is `\"`: its backslash is
+            // not the value's.
+            let v = m.as_str().trim_end_matches('\\');
+            let keep = match r.name {
+                "dsn-password" => !PLACEHOLDER.is_match(v),
+                // Names ordinary code uses for variables too: `token = next_token`.
+                "named-secret" | "bearer-token" => looks_secret(v) && DIGIT.is_match(v),
+                _ => looks_secret(v),
             };
-            if keep && !out.iter().any(|(_, o)| o.contains(v)) {
-                out.push((r.name, v.to_string()));
+            let at = m.start()..m.start() + v.len();
+            if !keep
+                || out
+                    .iter()
+                    .any(|(_, o)| o.start <= at.start && at.end <= o.end)
+            {
+                continue;
             }
+            if unmistakable(v) {
+                out.extend(occurrences(text, v).map(|o| (r.name, o)));
+            }
+            out.push((r.name, at));
         }
     }
     out
 }
 
-/// The text with every secret replaced by `[redacted:<rule>]`. Borrowed when
-/// nothing matched, which is nearly always.
+/// The text with every secret replaced by `[redacted:<rule>]`, each in its place.
+/// Borrowed when nothing matched, which is nearly always.
 pub fn redact(text: &str) -> Cow<'_, str> {
     let mut hits = find(text);
     if hits.is_empty() {
         return Cow::Borrowed(text);
     }
-    // Longest first, so a key inside a longer match is not half-replaced.
-    hits.sort_by_key(|h| std::cmp::Reverse(h.1.len()));
-    let mut out = text.to_string();
-    for (rule, v) in hits {
-        out = out.replace(&v, &format!("[redacted:{rule}]"));
+    // Overlapping places become one, named by the first and longest.
+    hits.sort_by_key(|(_, r)| (r.start, std::cmp::Reverse(r.end)));
+    let mut merged: Vec<(&'static str, Range<usize>)> = Vec::new();
+    for (rule, r) in hits {
+        match merged.last_mut() {
+            Some((_, last)) if r.start < last.end => last.end = last.end.max(r.end),
+            _ => merged.push((rule, r)),
+        }
     }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (rule, r) in merged {
+        out.push_str(&text[cursor..r.start]);
+        out.push_str(&format!("[redacted:{rule}]"));
+        cursor = r.end;
+    }
+    out.push_str(&text[cursor..]);
     Cow::Owned(out)
 }
 
@@ -226,5 +314,79 @@ mod tests {
             "{once}"
         );
         assert_eq!(redact(&once), once);
+    }
+
+    #[test]
+    fn a_short_password_is_hidden_in_its_place_and_stays_a_word_elsewhere() {
+        let w = "postgres";
+        let text = format!("{w}ql://{w}:{w}@localhost/db then the {w} migration, bypass and all");
+        assert_eq!(
+            redact(&text),
+            format!(
+                "{w}ql://{w}:[redacted:dsn-password]@localhost/db then the {w} migration, bypass and all"
+            )
+        );
+    }
+
+    #[test]
+    fn a_long_secret_is_hidden_again_where_it_repeats() {
+        let v = ["Zx81", "kjQ7", "mmW2", "pp"].concat();
+        let out = redact(&format!("DB_PASSWORD={v}\nthen I typed {v}, not {v}s")).into_owned();
+        assert_eq!(
+            out,
+            format!(
+                "DB_PASSWORD=[redacted:env-secret]\nthen I typed [redacted:env-secret], not {v}s"
+            )
+        );
+    }
+
+    #[test]
+    fn json_lowercase_and_bearer_secrets_are_hidden() {
+        let v = ["a1B2", "c3D4", "e5F6", "g7H8"].concat();
+        for (text, rule) in [
+            (format!(r#"{{"password": "{v}"}}"#), "password"),
+            (format!(r#"{{"OPENAI_API_KEY": "{v}"}}"#), "env-secret"),
+            (format!(r#"{{\"db_password\":\"{v}\"}}"#), "password"),
+            (format!("client_secret={v}"), "named-secret"),
+            (format!("apiKey: '{v}'"), "named-secret"),
+            (format!("Authorization: Bearer {v}"), "bearer-token"),
+        ] {
+            assert_eq!(
+                redact(&text),
+                text.replace(&v, &format!("[redacted:{rule}]"))
+            );
+        }
+    }
+
+    #[test]
+    fn code_that_only_names_a_token_is_left_alone() {
+        for text in [
+            "let token = self.next_token();",
+            "api_key = os.environ.get(NAME)",
+            "max_tokens: 200000",
+            "send it as a bearer authorization header",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn a_key_header_without_its_end_takes_only_the_key() {
+        let head = format!("{0}BEGIN PRIVATE KEY{0}", "-".repeat(5));
+        assert_eq!(
+            redact(&format!(
+                "a file starts with {head} and the decision was FTS5"
+            )),
+            "a file starts with [redacted:private-key-block] and the decision was FTS5"
+        );
+        let body = format!(
+            "{}\n{}\nQm9",
+            "MIIEvQIBADANBgkq".repeat(4),
+            "hkiG9w0BAQEFAASC".repeat(4)
+        );
+        assert_eq!(
+            redact(&format!("{head}\n{body}\n\n(cut) we kept FTS5")),
+            "[redacted:private-key-block]\n\n(cut) we kept FTS5"
+        );
     }
 }

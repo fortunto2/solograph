@@ -47,8 +47,10 @@ impl Config {
     /// that does not parse is an error: a typo must not silently hide both tools.
     pub fn load(root: &Path) -> Result<Option<Self>> {
         let path = root.join(crate::kb::config::FILE);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Ok(None);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let file: Option<File> =
             serde_yaml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
@@ -56,11 +58,28 @@ impl Config {
     }
 }
 
-/// The KB root and its brain section, when both exist.
-pub fn detect() -> Option<(PathBuf, Config)> {
-    let root = crate::kb::detect_root()?;
-    let cfg = Config::load(&root).ok()??;
-    Some((root, cfg))
+/// The KB root and its brain section; None without either, an error when the section
+/// is there and does not parse.
+pub fn detect() -> Result<Option<(PathBuf, Config)>> {
+    let Some(root) = crate::kb::detect_root() else {
+        return Ok(None);
+    };
+    Ok(Config::load(&root)?.map(|cfg| (root, cfg)))
+}
+
+pub fn required() -> Result<(PathBuf, Config)> {
+    detect()?.ok_or_else(|| anyhow::anyhow!("no brain: the KB has no `brain:` section"))
+}
+
+/// Refuses a capture from a private folder: every project's search reads the inbox.
+pub fn allowed_from(cwd: Option<&Path>) -> Result<()> {
+    match cwd.and_then(|c| crate::sessions::private_root(&c.to_string_lossy())) {
+        Some(root) => bail!(
+            "{} is marked private: nothing said here is written to the shared memory",
+            root.display()
+        ),
+        None => Ok(()),
+    }
 }
 
 /// A configured path: relative, and inside the root once joined.
@@ -170,14 +189,17 @@ pub fn capture(
     let Some(rel) = cfg.capture.as_deref() else {
         bail!("no `brain: capture:` in {}", crate::kb::config::FILE);
     };
-    let title = note.title.trim();
+    // The inbox is under git and searched from every project: no secret goes in.
+    let title = crate::secrets::redact(note.title.trim());
+    let title = title.as_ref();
     if title.is_empty() {
         bail!("a capture needs a title: the words someone would search for it by");
     }
     if title.chars().count() > MAX_TITLE {
         bail!("title over {MAX_TITLE} characters");
     }
-    let text = note.text.trim();
+    let text = crate::secrets::redact(note.text.trim());
+    let text = text.as_ref();
     if text.is_empty() {
         bail!("a capture needs text");
     }
@@ -193,7 +215,7 @@ pub fn capture(
     };
     let mut tags = vec!["brain".to_string()];
     for t in note.tags {
-        let t = t.trim().to_lowercase();
+        let t = crate::secrets::redact(t.trim()).to_lowercase();
         if !t.is_empty() && !tags.contains(&t) {
             tags.push(t);
         }
@@ -237,6 +259,7 @@ pub fn capture(
                     "path": shown.to_string_lossy(),
                     "kind": kind,
                     "chars": text.chars().count(),
+                    "redacted": title != note.title.trim() || text != note.text.trim(),
                 }));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -408,5 +431,31 @@ mod tests {
         assert_eq!(slug("!!! ???"), "note");
         assert_eq!(slug("A  b--c"), "a-b-c");
         assert_eq!(slug(&"я".repeat(80)).chars().count(), 60);
+    }
+
+    #[test]
+    fn a_capture_never_holds_a_secret_and_never_comes_from_a_private_folder() {
+        let t = kb("brain:\n  capture: inbox\n");
+        let cfg = Config::load(t.path()).unwrap().unwrap();
+        let v = ["a1B2", "c3D4", "e5F6", "g7H8"].concat();
+        let text = format!("deploy with API_TOKEN={v}");
+        let note = Note {
+            title: "handoff",
+            text: &text,
+            tags: &[],
+            kind: "handoff",
+            client: None,
+            topic: None,
+        };
+        let out = capture(t.path(), &cfg, &note, at()).unwrap();
+        assert_eq!(out["redacted"], true);
+        let file = t.path().join(out["path"].as_str().unwrap());
+        let written = std::fs::read_to_string(file).unwrap();
+        assert!(written.contains("API_TOKEN=[redacted:env-secret]") && !written.contains(&v));
+
+        assert!(allowed_from(Some(t.path())).is_ok() && allowed_from(None).is_ok());
+        std::fs::write(t.path().join(".solograph-private"), "").unwrap();
+        let e = allowed_from(Some(&t.path().join("sub"))).unwrap_err();
+        assert!(e.to_string().contains("private"), "{e}");
     }
 }

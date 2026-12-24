@@ -10,6 +10,8 @@ use regex::Regex;
 use crate::stem;
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").expect("static regex"));
+/// A word as the index has it: unicode61 splits at `_` too.
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W_]+").expect("static regex"));
 
 /// unicode61 lowercases but does not fold ё into е, so stored text and queries are folded here.
 pub fn fold(text: &str) -> String {
@@ -198,11 +200,21 @@ fn norm(text: &str) -> String {
 }
 
 /// The terms of `expr` (a match_expression() string) as (term, is a prefix), in
-/// the form `norm` gives words.
+/// the form `norm` gives words. A snake_case term is its parts, whole but the last,
+/// as FTS5 reads it.
 fn terms(expr: &str) -> Vec<(String, bool)> {
-    TERM.captures_iter(expr)
-        .map(|c| (norm(&c[1]), c.get(2).is_some()))
-        .collect()
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for c in TERM.captures_iter(expr) {
+        let term = norm(&c[1]);
+        let parts: Vec<&str> = term.split('_').filter(|p| !p.is_empty()).collect();
+        for (i, p) in parts.iter().enumerate() {
+            let t = (p.to_string(), c.get(2).is_some() && i + 1 == parts.len());
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
 }
 
 /// Whether `word`, normalised, is `term`: or starts with it, for a prefix term.
@@ -233,7 +245,7 @@ pub fn passages(body: &str, expr: &str, n: usize, width: usize) -> Vec<(usize, S
         }
         let mut seen = vec![false; terms.len()];
         let mut first: Option<usize> = None;
-        for m in WORD.find_iter(p) {
+        for m in TOKEN.find_iter(p) {
             let w = norm(m.as_str());
             for (k, t) in terms.iter().enumerate() {
                 if is_term(&w, t) {
@@ -280,7 +292,7 @@ pub fn window_snippet(body: &str, expr: &str) -> Option<String> {
         let w = norm(w);
         terms.iter().any(|t| is_term(&w, t))
     };
-    let first = WORD.find_iter(body).find(|m| hit(m.as_str()))?;
+    let first = TOKEN.find_iter(body).find(|m| hit(m.as_str()))?;
     // Words in a byte window around the hit, then 8 before and 16 after it.
     let floor = |mut i: usize| {
         while !body.is_char_boundary(i) {
@@ -290,7 +302,7 @@ pub fn window_snippet(body: &str, expr: &str) -> Option<String> {
     };
     let from = floor(first.start().saturating_sub(800));
     let to = floor((first.end() + 1600).min(body.len()));
-    let words: Vec<regex::Match> = WORD.find_iter(&body[from..to]).collect();
+    let words: Vec<regex::Match> = TOKEN.find_iter(&body[from..to]).collect();
     let at = words
         .iter()
         .position(|m| m.start() + from == first.start())?;
@@ -432,5 +444,21 @@ mod tests {
         let body = format!("İstanbul notes. {} then the webhook fired.", "x ".repeat(5));
         let snip = window_snippet(&body, &match_expression("webhook")).unwrap();
         assert!(snip.contains("«webhook» fired"), "{snip}");
+    }
+
+    #[test]
+    fn a_word_inside_a_snake_case_name_is_read_as_the_index_found_it() {
+        let expr = super::match_expression("montage profile");
+        assert_eq!(
+            super::passages("Edited resolve_montage_profile today", &expr, 1, 400).len(),
+            1
+        );
+        let snip = super::window_snippet("Edited resolve_montage_profile today", &expr).unwrap();
+        assert!(snip.contains("«montage»"), "{snip}");
+        let whole = super::match_expression("resolve_montage_profile");
+        assert_eq!(
+            super::passages("Edited resolve_montage_profile today", &whole, 1, 400).len(),
+            1
+        );
     }
 }

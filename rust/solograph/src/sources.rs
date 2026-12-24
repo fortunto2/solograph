@@ -129,6 +129,19 @@ impl SourceIndex {
         )?)
     }
 
+    /// An error naming the sources there are, when `source` matches none of them:
+    /// an empty answer about a source that does not exist reads as "nothing there".
+    pub fn check_source(&self, source: Option<&str>) -> Result<()> {
+        let Some(want) = source else { return Ok(()) };
+        let known = self.list_sources()?;
+        let names: Vec<&str> = known.iter().filter_map(|s| s["source"].as_str()).collect();
+        let lower = want.to_lowercase();
+        if names.iter().any(|n| n.to_lowercase().contains(&lower)) {
+            return Ok(());
+        }
+        anyhow::bail!("no source \"{want}\"; there are: {}", names.join(", "))
+    }
+
     /// Per source: documents + videos + makers, with the video/chunk split.
     pub fn list_sources(&self) -> Result<Vec<Value>> {
         let db = &self.store.db;

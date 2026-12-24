@@ -11,6 +11,14 @@ use serde_json::{Value, json};
 
 use crate::sources::SourceIndex;
 
+/// The address to listen on: this machine only, unless SOLOGRAPH_SEARCH_HOST says
+/// otherwise (a container sets 0.0.0.0). There is no authentication here.
+fn host(configured: Option<String>) -> String {
+    configured
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
+
 pub fn port() -> u16 {
     crate::paths::env_port("SOLOGRAPH_SEARCH_PORT", 8002)
 }
@@ -53,7 +61,13 @@ pub fn handle(idx: &SourceIndex, url: &str) -> (u16, Value) {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let result = match path {
         "/search" => search(idx, query),
-        "/sources" => idx.list_sources().map(|s| (200, json!({"sources": s}))),
+        "/sources" => idx.list_sources().map(|mut s| {
+            // Where the index lies on this disk is nobody's business over HTTP.
+            for o in s.iter_mut().filter_map(Value::as_object_mut) {
+                o.remove("path");
+            }
+            (200, json!({"sources": s}))
+        }),
         "/health" => idx.count().and_then(|total| {
             Ok((
                 200,
@@ -108,8 +122,9 @@ pub fn serve(port: u16) -> Result<()> {
         sources.len(),
         names.join(", ")
     );
-    let server = tiny_http::Server::http(("0.0.0.0", port)).map_err(|e| anyhow!("{e}"))?;
-    println!("Solograph search API on :{port}");
+    let host = host(std::env::var("SOLOGRAPH_SEARCH_HOST").ok());
+    let server = tiny_http::Server::http((host.as_str(), port)).map_err(|e| anyhow!("{e}"))?;
+    println!("Solograph search API on {host}:{port}");
     println!("  GET /search?q=AI+tool&source=producthunt&n=5");
     println!("  GET /sources");
     println!("  GET /health");

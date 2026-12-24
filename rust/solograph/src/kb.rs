@@ -129,8 +129,17 @@ fn implicit_root(cwd: &Path) -> Option<PathBuf> {
 ///
 /// Walks like os.walk: a symlink to a directory is listed but not entered, a
 /// symlink to a file is a file.
-fn walk(root: &Path, dir: &Path, cfg: &Config, found: &mut Vec<(String, PathBuf)>) {
+/// A folder that cannot be read goes to `unread`, relative to the root with a `/`.
+fn walk(
+    root: &Path,
+    dir: &Path,
+    cfg: &Config,
+    found: &mut Vec<(String, PathBuf)>,
+    unread: &mut Vec<String>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
+        let rel = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy();
+        unread.push(format!("{rel}/"));
         return;
     };
     let mut subdirs = Vec::new();
@@ -169,7 +178,7 @@ fn walk(root: &Path, dir: &Path, cfg: &Config, found: &mut Vec<(String, PathBuf)
         }
     }
     for sub in subdirs {
-        walk(root, &sub, cfg, found);
+        walk(root, &sub, cfg, found, unread);
     }
 }
 
@@ -326,6 +335,9 @@ pub struct KnowledgeBase {
     pub config: Config,
     /// When `.solograph.yaml` was read: a long-lived server re-reads it on change.
     config_stamp: Option<SystemTime>,
+    /// Files and folders the last sync could not read. Their pages stay indexed as
+    /// they were.
+    pub unread: Vec<String>,
     aliases: Option<(PathBuf, SystemTime, Aliases)>,
 }
 
@@ -358,6 +370,8 @@ fn config_stamp(root: &Path) -> Option<SystemTime> {
 
 impl KnowledgeBase {
     pub fn open(root: &Path, db_dir: Option<&Path>) -> Result<Self> {
+        // Before the store, which would create the folder and then find it empty.
+        Self::check_root(root)?;
         let dir = db_dir.map_or_else(|| root.join(".solo").join("kb"), Path::to_path_buf);
         let mut store = FtsStore::open_with(&dir.join(DB_FILE), layout())?;
         store.redact_existing()?;
@@ -366,8 +380,19 @@ impl KnowledgeBase {
             store,
             config: Config::load(root)?,
             config_stamp: config_stamp(root),
+            unread: Vec::new(),
             aliases: None,
         })
+    }
+
+    fn check_root(root: &Path) -> Result<()> {
+        if !root.is_dir() {
+            anyhow::bail!(
+                "the knowledge base is not at {}: moved, renamed or not mounted (KB_PATH)",
+                root.display()
+            );
+        }
+        Ok(())
     }
 
     pub fn sync(&mut self) -> Result<SyncReport> {
@@ -377,6 +402,8 @@ impl KnowledgeBase {
     /// Only the files under `prefix` (the wiki): the hint reads nothing else, and the
     /// whole tree was 7x the directories (a client checkout alone held 949 of 1187).
     pub fn sync_under(&mut self, prefix: Option<&str>) -> Result<SyncReport> {
+        // A root that went away under a running server emptied the whole index.
+        Self::check_root(&self.root)?;
         // The MCP server keeps one KnowledgeBase for its life; a config it never
         // re-read fought every CLI run over what the index holds (review, 28 Oct).
         let stamp = config_stamp(&self.root);
@@ -386,9 +413,33 @@ impl KnowledgeBase {
         }
         let mut files = Vec::new();
         let dir = prefix.map_or_else(|| self.root.clone(), |p| self.root.join(p));
-        walk(&self.root, &dir, &self.config, &mut files);
-        self.store
-            .sync_under(&files, &parse_markdown, false, None, prefix)
+        let mut unread = Vec::new();
+        if dir.is_dir() {
+            walk(&self.root, &dir, &self.config, &mut files, &mut unread);
+        }
+        // Pages under a folder that would not open are listed as they are known: the
+        // sync then finds them unreadable, not vanished, and keeps them.
+        for folder in &unread {
+            let kept: Vec<String> = self
+                .store
+                .db
+                .prepare_cached("SELECT doc_id FROM docs WHERE substr(doc_id, 1, length(?1)) = ?1")?
+                .query_map([folder], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            files.extend(kept.into_iter().map(|id| (id.clone(), self.root.join(id))));
+        }
+        let report = self
+            .store
+            .sync_under(&files, &parse_markdown, false, None, prefix)?;
+        let inside = |f: &String| unread.iter().any(|d| f.starts_with(d.as_str()));
+        let files: Vec<String> = report
+            .failed
+            .iter()
+            .filter(|f| !inside(f))
+            .cloned()
+            .collect();
+        self.unread = unread.into_iter().chain(files).collect();
+        Ok(report)
     }
 
     /// The KB's alias table, re-read when the file changes; None without one.
