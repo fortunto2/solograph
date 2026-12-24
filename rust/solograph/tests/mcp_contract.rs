@@ -121,12 +121,29 @@ fn fixture(t: &Path) -> Vec<(&'static str, String)> {
     )
     .unwrap();
     let repo = t.join("active/video");
-    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .env("HOME", t)
+            .status()
+            .unwrap()
+            .success()
+    );
     std::fs::write(
         repo.join("montage.py"),
         "class MontageProfile:\n    pass\n\ndef resolve_montage_profile():\n    pass\n",
     )
     .unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["add", "montage.py"])
+            .env("HOME", t)
+            .status()
+            .unwrap()
+            .success()
+    );
     let s = |p: &Path| p.display().to_string();
     vec![
         ("HOME", s(t)),

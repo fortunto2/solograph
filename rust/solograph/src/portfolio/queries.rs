@@ -20,6 +20,7 @@ pub struct DupesQuery<'a> {
 impl Portfolio {
     /// A project's packages, by source then name.
     pub fn dependencies(&self, project: &str) -> Result<Vec<Value>> {
+        let project = self.indexed(project)?;
         let mut stmt = self.db.prepare(
             "SELECT name, version, source FROM packages WHERE project = ? ORDER BY source, name",
         )?;
@@ -58,7 +59,7 @@ impl Portfolio {
         }
         if let Some(p) = q.project {
             filter.push("f.project = ?".into());
-            args.push(p.to_string());
+            args.push(self.indexed(p)?);
         }
         let sql = format!(
             "SELECT s.name, s.kind, count(*) AS n, count(DISTINCT f.project), \

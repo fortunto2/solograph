@@ -48,6 +48,11 @@ jobs:
       - name: Smoke test the binary
         run: |
           cp rust/target/release/solograph "${{ matrix.asset }}"
+          if [ "$RUNNER_OS" = macOS ]; then
+            codesign --force --sign - "${{ matrix.asset }}"
+            flags=$(codesign -dv --verbose=4 "${{ matrix.asset }}" 2>&1)
+            echo "$flags" | grep 'flags=.*(adhoc)'
+          fi
           ./"${{ matrix.asset }}" --version
       - name: Attach to the draft
         env:

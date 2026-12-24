@@ -60,11 +60,11 @@ fn new_checkouts_are_appended_and_outside_entries_kept() {
     let report = refresh(&reg, Some(vec![active])).unwrap();
     assert_eq!(names(&reg), ["old-one", "nested", "new-one"]);
     assert_eq!(report.added, ["new-one"]);
-    assert!(report.removed.is_empty());
+    assert!(report.missing.is_empty());
 }
 
 #[test]
-fn an_entry_whose_directory_is_gone_is_dropped_and_named() {
+fn missing_returns_or_moves() {
     let t = tempfile::tempdir().unwrap();
     let here = repo(&t.path().join("here"), &[]);
     let reg = t.path().join("registry.yaml");
@@ -74,8 +74,25 @@ fn an_entry_whose_directory_is_gone_is_dropped_and_named() {
         "",
     );
     let report = refresh(&reg, Some(vec![])).unwrap();
-    assert_eq!(names(&reg), ["here"]);
-    assert_eq!(report.removed, ["deleted"]);
+    assert_eq!(names(&reg), ["here", "deleted"]);
+    assert_eq!(report.missing, ["deleted"]);
+    let mut data = load(&reg).unwrap().unwrap();
+    assert!(data.projects[1].missing_since.is_some());
+    assert_eq!(listing(&data, None).unwrap().len(), 1);
+    data.projects[1].status = "paused".into();
+    std::fs::write(&reg, super::to_yaml(&data)).unwrap();
+    let old = repo(&t.path().join("deleted"), &[]);
+    refresh(&reg, Some(vec![])).unwrap();
+    let back = load(&reg).unwrap().unwrap();
+    assert!(back.projects[1].missing_since.is_none());
+    assert_eq!(back.projects[1].status, "paused");
+    let moved = t.path().join("new/deleted");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(old, &moved).unwrap();
+    refresh(&reg, Some(vec![moved.parent().unwrap().into()])).unwrap();
+    let back = load(&reg).unwrap().unwrap();
+    assert_eq!(back.projects[1].path, moved.display().to_string());
+    assert_eq!(back.projects[1].status, "paused");
 }
 
 #[test]
@@ -325,4 +342,32 @@ fn listing_leaves_foreign_out_unless_named() {
         listing(&r, Some(&named)).unwrap(),
         vec![format!("clone|{}", b.display())]
     );
+}
+
+#[test]
+fn concurrent_refresh_keeps_edit() {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("registry.yaml");
+    let a = repo(&t.path().join("one/app"), &[]);
+    let b = repo(&t.path().join("two/site"), &[]);
+    python_registry(&path, &[("app", &a)], "");
+    let before = super::revision(&path).unwrap();
+    let original = load(&path).unwrap().unwrap();
+    let mut edited = original.clone();
+    edited.projects[0].status = "excluded".into();
+    std::fs::write(&path, super::to_yaml(&edited)).unwrap();
+    assert!(
+        super::refresh_once(&path, Some(vec![]), before, original)
+            .unwrap()
+            .is_none()
+    );
+    std::thread::scope(|scope| {
+        for dir in [&a, &b] {
+            let path = &path;
+            scope.spawn(move || refresh(path, Some(vec![dir.parent().unwrap().into()])).unwrap());
+        }
+    });
+    let reg = load(&path).unwrap().unwrap();
+    assert_eq!(reg.projects.len(), 2);
+    assert_eq!(reg.projects[0].status, "excluded");
 }

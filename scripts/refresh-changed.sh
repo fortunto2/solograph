@@ -1,7 +1,5 @@
 #!/bin/bash
-# Keep the portfolio index current: add new checkouts to the registry, then
-# reindex what moved, walking the registry rather than the disk; last, read new
-# transcripts into the session index.
+# Archive new transcripts, then refresh the registry and scan changed files.
 #
 # Why the registry: `solograph scan --project NAME` validates NAME against
 # ~/.solo/registry.yaml, and the registry carries each project's path — including
@@ -12,7 +10,7 @@
 # that are not in the registry failed with "Project not found" and were counted
 # as done. Walking the registry makes the mismatch impossible by construction.
 #
-# The registry itself is refreshed first (`solograph registry`: merges, never
+# The registry is refreshed before scanning (`solograph registry`: merges, never
 # replaces). It had been generated once, in February, and by October 40 projects
 # in active/ were not in it, so no amount of nightly scanning reached them.
 #
@@ -32,7 +30,6 @@ SOLOGRAPH="$HOME/startups/shared/solograph"
 # "sessions — N read, …").
 CLI="$HOME/.solo/bin/solograph"
 REGISTRY="$HOME/.solo/registry.yaml"
-STAMP_DIR="$SOLOGRAPH/.refresh-stamps"
 LOG="$SOLOGRAPH/.refresh.log"
 # YAML is read by the binary, never by a Python: Homebrew moved python3 to 3.14
 # on 21 Aug without PyYAML and 70 nights scanned zero projects; on 28 Oct the
@@ -76,7 +73,18 @@ else
     SCOPE_SRC="whole registry"
 fi
 
-mkdir -p "$STAMP_DIR"
+mkdir -p "$SOLOGRAPH"
+# Archive transcripts even when load or a registry error prevents scanning.
+sync_rc=0
+sessions=$(nice -n 10 "$CLI" sync-sessions 2>>"$LOG") || sync_rc=$?
+report_sessions() {
+    [ -z "$sessions" ] || say "$sessions"
+    if [ "$sync_rc" -ne 0 ]; then
+        say "FAILED syncing the session index"
+        exit "$sync_rc"
+    fi
+}
+trap report_sessions EXIT
 
 # Load average, not the hour — but only as a last resort. The job already runs
 # as a launchd Background process (E-cores, low-priority I/O) plus nice 10, so
@@ -91,33 +99,28 @@ if [ "$load" -gt "$limit" ]; then
     exit 0
 fi
 
-"$CLI" registry >> "$LOG" 2>&1 || { say "FAILED refreshing $REGISTRY"; exit 1; }
+registry=$("$CLI" registry 2>>"$LOG") || { say "FAILED refreshing $REGISTRY"; exit 1; }
+echo "$registry" >> "$LOG"
+missing=$(echo "$registry" | sed -n 's/^  missing: / missing: /p')
 
 # Read the registry before the loop, not in a process substitution: a crash
 # there is invisible to the loop, which just sees no lines and reports success.
 PROJECTS=$("$CLI" registry --list --registry "$REGISTRY" ${NARROW:+$NARROW "$NARROW_TO"} 2>>"$LOG") \
     || { say "FAILED reading $REGISTRY${NARROW:+ $NARROW $NARROW_TO}"; exit 1; }
-[ -n "$PROJECTS" ] || { say "FAILED: $REGISTRY lists no projects"; exit 1; }
+[ -n "$PROJECTS" ] || { say "FAILED: $REGISTRY lists no projects$missing"; exit 1; }
 [ -n "$SKIP" ] && say "skipping: $SKIP (SOLOGRAPH_SKIP)"
 
-scanned=0; failed=0; quiet=0
+scanned=0; failed=0; quiet=0; skipped=0
 while IFS='|' read -r name path; do
     [ -n "$name" ] || continue
-    case " $SKIP " in *" $name "*) continue ;; esac
-    [ -d "$path/.git" ] || { say "no git checkout: $name"; continue; }
-
-    # One stamp per project, so a failure anywhere leaves the others alone —
-    # a single shared stamp marked crashed projects as fresh and they stayed
-    # behind for good.
-    stamp="$STAMP_DIR/$name"
-    started=$(date +%Y-%m-%dT%H:%M:%S)
+    case " $SKIP " in *" $name "*) skipped=$((skipped + 1)); continue ;; esac
+    [ -d "$path" ] || { say "missing directory: $name"; skipped=$((skipped + 1)); continue; }
 
     # Every scan is incremental: a file is re-read only when its mtime or size
-    # changed, which also catches uncommitted, reverted and untracked work that
+    # changed, which also catches uncommitted and reverted work that
     # a git log window cannot. A project with nothing to do says "unchanged".
     if out=$(nice -n 10 "$CLI" scan --project "$name" 2>&1); then
         echo "$out" >> "$LOG"
-        echo "$started" > "$stamp"        # stamp only a pass that finished
         if echo "$out" | grep -q "$name: unchanged"; then
             quiet=$((quiet + 1))
         else
@@ -126,22 +129,11 @@ while IFS='|' read -r name path; do
         fi
     else
         echo "$out" >> "$LOG"
-        say "FAILED $name — stamp left alone, it will retry"
+        say "FAILED $name"
         failed=$((failed + 1))
     fi
 done <<< "$PROJECTS"
 
-say "done — scanned $scanned, unchanged $quiet, failed $failed (scope: $SCOPE_SRC)"
+say "done — scanned $scanned, unchanged $quiet, failed $failed, skipped $skipped (scope: $SCOPE_SRC)$missing"
 
-# The session index is the archive: Claude Code deletes transcripts after 30
-# days, and the index only reads them when someone searches. A month without a
-# session_search would lose that month, so read new and grown transcripts here.
-sync_rc=0
-sessions=$("$CLI" sync-sessions 2>>"$LOG") || sync_rc=$?
-if [ "$sync_rc" -eq 0 ]; then
-    say "$sessions"
-else
-    say "FAILED syncing the session index"
-    failed=$((failed + 1))
-fi
-[ "$failed" -eq 0 ]
+[ "$failed" -eq 0 ] && [ "$sync_rc" -eq 0 ]

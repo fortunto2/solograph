@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS files(
 CREATE TABLE IF NOT EXISTS symbols(
     id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT, line INTEGER
 );
+CREATE TABLE IF NOT EXISTS registry_binding(id INTEGER PRIMARY KEY CHECK(id=1),path TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS symbols_exact ON symbols(lower(replace(name,'_','')));
 CREATE INDEX IF NOT EXISTS symbols_file ON symbols(file_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
     words, tokenize='unicode61 remove_diacritics 2'
@@ -48,7 +50,7 @@ const MAP_COLUMNS: [(&str, &str, &str); 4] = [
     ("symbols", "sig", "TEXT"),
     ("symbols", "refs", "INTEGER"),
 ];
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 fn migrate(db: &Connection) -> Result<()> {
     let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
@@ -61,10 +63,14 @@ fn migrate(db: &Connection) -> Result<()> {
         return Ok(());
     }
     // Version 0 has none of them: they are added and the version set in one transaction.
-    for (table, column, kind) in MAP_COLUMNS {
-        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+    if version(&tx)? < 1 {
+        for (table, column, kind) in MAP_COLUMNS {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
     }
-    tx.execute("UPDATE files SET mtime = NULL", [])?;
+    if version(&tx)? < 2 {
+        tx.execute("UPDATE files SET mtime = NULL", [])?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -85,6 +91,7 @@ pub fn default_db_path() -> PathBuf {
 #[derive(Debug, Default)]
 pub struct ScanReport {
     pub read: usize,
+    pub unreadable: usize,
     pub unchanged: usize,
     pub removed: usize,
     pub symbols: usize,
@@ -189,12 +196,84 @@ impl Portfolio {
             .optional()?)
     }
 
-    /// Upsert registry entries; with `prune`, drop projects no longer listed. Returns the dropped names.
-    pub fn sync_projects(&mut self, entries: &[Project], prune: bool) -> Result<Vec<String>> {
+    fn indexed(&self, name: &str) -> Result<String> {
+        let exact = self
+            .resolve(name)?
+            .ok_or_else(|| anyhow::anyhow!(not_found(name)))?;
+        if self.scanned_at(&exact)?.is_none() {
+            anyhow::bail!("{exact}: not indexed")
+        }
+        Ok(exact)
+    }
+
+    fn scanned_at(&self, name: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT scanned_at FROM projects WHERE name=?",
+            [name],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn sync_projects(
+        &mut self,
+        entries: &[Project],
+        registry: Option<&Path>,
+        replace: bool,
+    ) -> Result<Vec<String>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for e in entries {
+        if let Some(path) = registry {
+            let canonical = path.canonicalize()?;
+            let path = canonical.to_string_lossy();
+            if !replace
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM registry_binding WHERE path<>?)",
+                    [path.as_ref()],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                anyhow::bail!(
+                    "store belongs to another registry; use --replace-registry to switch to {path}"
+                );
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO registry_binding VALUES(1,?)",
+                [path.as_ref()],
+            )?;
+        }
+        let mut dropped = Vec::new();
+        let listed: HashMap<_, _> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.status.as_str()))
+            .collect();
+        let all: Vec<(String, Option<String>)> = tx
+            .prepare("SELECT name,status FROM projects")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (name, status) in all {
+            let purge = match listed.get(name.as_str()).copied() {
+                None | Some(crate::registry::EXCLUDED) => true,
+                Some(crate::registry::FOREIGN) => {
+                    status.as_deref() != Some(crate::registry::FOREIGN)
+                }
+                _ => false,
+            };
+            if purge {
+                let ids: Vec<i64> = tx
+                    .prepare("SELECT id FROM files WHERE project = ?")?
+                    .query_map([&name], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                forget_files(&tx, &ids)?;
+                tx.execute("DELETE FROM packages WHERE project = ?", [&name])?;
+                tx.execute("DELETE FROM projects WHERE name = ?", [&name])?;
+                dropped.push(name);
+            }
+        }
+        for e in entries
+            .iter()
+            .filter(|e| e.status != crate::registry::EXCLUDED)
+        {
             let desc: String = e
                 .description
                 .as_deref()
@@ -208,24 +287,6 @@ impl Portfolio {
                  last_commit = excluded.last_commit, description = excluded.description",
                 params![e.name, e.path, e.stacks.join(","), e.status, e.last_commit.clone().unwrap_or_default(), desc],
             )?;
-        }
-        let mut dropped = Vec::new();
-        if prune {
-            let listed: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-            let all: Vec<String> = tx
-                .prepare("SELECT name FROM projects")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for name in all.into_iter().filter(|n| !listed.contains(n.as_str())) {
-                let ids: Vec<i64> = tx
-                    .prepare("SELECT id FROM files WHERE project = ?")?
-                    .query_map([&name], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                forget_files(&tx, &ids)?;
-                tx.execute("DELETE FROM packages WHERE project = ?", [&name])?;
-                tx.execute("DELETE FROM projects WHERE name = ?", [&name])?;
-                dropped.push(name);
-            }
         }
         tx.commit()?;
         Ok(dropped)
@@ -249,14 +310,24 @@ impl Portfolio {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut seen: HashSet<String> = HashSet::new();
-        for (fp, lang) in project_files(root) {
+        let files = project_files(root)?;
+        for fp in &files {
+            let Some(lang) = fp
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| crate::scanner::lang_of(crate::scanner::suffix(n)))
+            else {
+                continue;
+            };
+
             let rel = fp
                 .strip_prefix(root)
-                .unwrap_or(&fp)
+                .unwrap_or(fp)
                 .to_string_lossy()
                 .into_owned();
             seen.insert(rel.clone());
-            let Ok(st) = std::fs::metadata(&fp) else {
+            let Ok(st) = std::fs::metadata(fp) else {
+                report.unreadable += 1;
                 continue;
             };
             let (mtime, size) = (mtime_of(&st), st.len() as i64);
@@ -268,17 +339,19 @@ impl Portfolio {
                 report.unchanged += 1;
                 continue;
             }
+            let Ok(source) = std::fs::read(fp) else {
+                report.unreadable += 1;
+                continue;
+            };
             if let Some(&(id, _, _)) = prev {
                 forget_files(&tx, &[id])?;
             }
-            let source = std::fs::read(&fp).ok();
-            let lines = source
-                .as_ref()
-                .map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count() as i64 + 1);
+            let lines = source.iter().filter(|&&c| c == b'\n').count() as i64 + 1;
             // Only code is asked who mentions a name: markup and config would add
             // a third to the store for references nobody ranks by.
-            let (symbols, idents) = match &source {
-                Some(src) if has_symbols(lang) => (
+            let (symbols, idents) = if has_symbols(lang) {
+                let src = &source;
+                (
                     ex.extract_source(src, lang),
                     Some(
                         ident_hashes(src)
@@ -286,8 +359,9 @@ impl Portfolio {
                             .flat_map(|h| h.to_le_bytes())
                             .collect::<Vec<u8>>(),
                     ),
-                ),
-                _ => (Vec::new(), None),
+                )
+            } else {
+                (Vec::new(), None)
             };
             tx.execute(
                 "INSERT INTO files(project, path, lang, lines, mtime, size, idents) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -326,7 +400,7 @@ impl Portfolio {
             count_references(&tx, name)?;
         }
         tx.execute("DELETE FROM packages WHERE project = ?", [name])?;
-        for pkg in scan_deps(root) {
+        for pkg in scan_deps(&files) {
             tx.execute(
                 "INSERT OR REPLACE INTO packages(project, name, version, source) VALUES (?, ?, ?, ?)",
                 params![name, pkg.name, pkg.version, pkg.source],
@@ -351,6 +425,13 @@ impl Portfolio {
         project: Option<&str>,
         kind: Option<&str>,
     ) -> Result<Vec<Value>> {
+        let resolved = project.map(|p| self.indexed(p)).transpose()?;
+        let project = resolved.as_deref();
+        if let Some(k) = kind
+            && !matches!(k, "function" | "class" | "protocol")
+        {
+            anyhow::bail!("unknown kind {k}: expected function, class or protocol")
+        }
         let words: Vec<String> = query
             .split_whitespace()
             .map(|w| {
@@ -363,53 +444,51 @@ impl Portfolio {
         if expr.is_empty() {
             return Ok(Vec::new());
         }
-        let mut sql = String::from(
-            "SELECT s.id, s.name, s.kind, s.line, f.path, f.project, bm25(symbols_fts) AS rank \
-             FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.rowid JOIN files f ON f.id = s.file_id \
-             WHERE symbols_fts MATCH ?1",
-        );
-        if project.is_some() {
-            sql.push_str(" AND f.project = ?3");
-        }
-        if kind.is_some() {
-            sql.push_str(if project.is_some() {
-                " AND s.kind = ?4"
-            } else {
-                " AND s.kind = ?3"
-            });
-        }
-        sql.push_str(" ORDER BY rank LIMIT ?2");
+        let columns = "s.id,s.name,s.kind,s.line,f.path,f.project,p.scanned_at";
+        let joins = "JOIN files f ON f.id=s.file_id JOIN projects p ON p.name=f.project";
+        let filters = "AND (?3 IS NULL OR f.project=?3) AND (?4 IS NULL OR s.kind=?4)";
+        let mut exact_stmt = self.db.prepare(&format!(
+            "SELECT {columns}, -1.0 FROM symbols s {joins}
+             WHERE lower(replace(s.name,'_',''))=?1 {filters} LIMIT ?2"
+        ))?;
+        let mut fts = self.db.prepare(&format!(
+            "SELECT {columns}, bm25(symbols_fts) AS rank FROM symbols_fts
+             JOIN symbols s ON s.id=symbols_fts.rowid {joins}
+             WHERE symbols_fts MATCH ?1 {filters} ORDER BY rank LIMIT ?2"
+        ))?;
         let exact: String = query
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '_')
             .collect::<String>()
             .to_lowercase();
         let limit = (n * 5).max(50) as i64;
-        let mut stmt = self.db.prepare(&sql)?;
         let mut order: Vec<i64> = Vec::new();
         let mut hits: HashMap<i64, (i32, Map<String, Value>)> = HashMap::new();
         let all_words = crate::text::all_terms(&words);
-        for m in [all_words.as_str(), expr.as_str()] {
-            let mut binds: Vec<Box<dyn rusqlite::ToSql>> =
-                vec![Box::new(m.to_string()), Box::new(limit)];
-            binds.extend(project.map(|p| Box::new(p.to_string()) as Box<dyn rusqlite::ToSql>));
-            binds.extend(kind.map(|k| Box::new(k.to_string()) as Box<dyn rusqlite::ToSql>));
-            let rows = stmt.query_map(
-                rusqlite::params_from_iter(binds.iter().map(|b| b.as_ref())),
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, f64>(6)?,
-                    ))
-                },
-            )?;
+        for (m, tier) in [
+            (exact.as_str(), -1),
+            (all_words.as_str(), 0),
+            (expr.as_str(), 1),
+        ] {
+            let (stmt, cap) = if tier < 0 {
+                (&mut exact_stmt, n as i64)
+            } else {
+                (&mut fts, limit)
+            };
+            let rows = stmt.query_map(params![m, cap, project, kind], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, f64>(7)?,
+                ))
+            })?;
             for row in rows {
-                let (sid, name, k, line, path, proj, rank) = row?;
+                let (sid, name, k, line, path, proj, scanned_at, rank) = row?;
                 if hits.contains_key(&sid) {
                     continue;
                 }
@@ -418,14 +497,10 @@ impl Portfolio {
                 } else {
                     1.0
                 };
-                let tier = if m != expr || !expr.contains(" OR ") {
-                    0
-                } else {
-                    1
-                };
                 let mut h = Map::new();
                 h.insert("name".into(), json!(name));
                 h.insert("kind".into(), json!(k));
+                h.insert("scanned_at".into(), json!(scanned_at));
                 h.insert("project".into(), json!(proj));
                 h.insert("file".into(), json!(path));
                 h.insert("line".into(), json!(line));

@@ -35,12 +35,6 @@ pub fn lang_of(ext: &str) -> Option<&'static str> {
     })
 }
 
-const EXTENSIONS: &[&str] = &[
-    ".py", ".php", ".inc", ".tf", ".hcl", ".js", ".mjs", ".cjs", ".html", ".htm", ".css", ".scss",
-    ".yml", ".yaml", ".sh", ".bash", ".sql", ".toml", ".swift", ".ts", ".tsx", ".kt", ".rs", ".go",
-    ".java", ".rb", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp",
-];
-
 const SKIP_DIRS: &[&str] = &[
     ".git",
     ".claude",
@@ -116,10 +110,16 @@ pub fn is_skipped_file(name: &str) -> bool {
 fn keep(root: &Path, fp: &Path) -> bool {
     let name = fp.file_name().unwrap_or_default().to_string_lossy();
     let inside = fp.strip_prefix(root).unwrap_or(fp);
-    !skipped_dir(inside) && !is_skipped_file(&name) && fp.is_file()
+    // Keep inaccessible paths in the scan so a failed stat cannot look like deletion.
+    !skipped_dir(inside)
+        && !is_skipped_file(&name)
+        && match fp.metadata() {
+            Ok(meta) => meta.is_file(),
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        }
 }
 
-/// The files git tracks, or None when it is not a checkout. Each path once: mid-
+/// The files git tracks, or None on git failure. Each path once: mid-
 /// merge, a conflicted path is listed once per stage, and the second copy failed
 /// the scan on UNIQUE(project, path).
 fn tracked_files(root: &Path) -> Option<Vec<PathBuf>> {
@@ -137,46 +137,40 @@ fn tracked_files(root: &Path) -> Option<Vec<PathBuf>> {
     )
 }
 
-/// (path, language) for every source file in a project, git-tracked when possible.
-pub fn project_files(root: &Path) -> Vec<(PathBuf, &'static str)> {
-    if let Some(tracked) = tracked_files(root) {
-        return tracked
-            .into_iter()
-            .filter_map(|fp| {
-                let name = fp.file_name()?.to_string_lossy().into_owned();
-                let lang = lang_of(suffix(&name))?;
-                keep(root, &fp).then_some((fp, lang))
-            })
-            .collect();
-    }
-    let mut all = Vec::new();
-    walk(root, &mut all);
-    let mut out = Vec::new();
-    for ext in EXTENSIONS {
-        for fp in &all {
-            let name = fp.file_name().unwrap_or_default().to_string_lossy();
-            if name.ends_with(ext) && keep(root, fp) {
-                out.push((fp.clone(), lang_of(ext).unwrap_or("text")));
+/// Share the same tracked paths and exclusions with dependency discovery.
+pub fn project_files(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    // Git first: a project can be a folder inside a checkout, without its own `.git`.
+    let mut files = match tracked_files(root) {
+        Some(tracked) => tracked,
+        None => match root.join(".git").symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut all = Vec::new();
+                walk(root, &mut all)?;
+                all
             }
-        }
-    }
-    out
+            // A checkout git cannot read: walking it would index what it ignores.
+            _ => anyhow::bail!("git ls-files failed in {}", root.display()),
+        },
+    };
+    files.retain(|p| keep(root, p));
+    Ok(files)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<_> = entries.flatten().collect();
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut paths = std::fs::read_dir(dir)
+        .with_context(|| format!("cannot read {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
     paths.sort_by_key(|e| e.path());
     for e in paths {
-        let Ok(ft) = e.file_type() else { continue };
+        let ft = e.file_type()?;
         if ft.is_dir() && !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()) {
-            walk(&e.path(), out);
+            walk(&e.path(), out)?;
         } else if !ft.is_dir() {
             out.push(e.path());
         }
     }
+    Ok(())
 }
 
 const QUERIES: [(&str, &str); 16] = [
@@ -190,7 +184,7 @@ const QUERIES: [(&str, &str); 16] = [
     ),
     (
         "typescript",
-        "(function_declaration name: (identifier) @func.def)\n(method_definition name: (property_identifier) @func.def)\n(class_declaration name: (type_identifier) @class.def)\n(variable_declarator name: (identifier) @func.def value: (arrow_function))",
+        "(interface_declaration name: (type_identifier) @protocol.def)\n(type_alias_declaration name: (type_identifier) @class.def)\n(enum_declaration name: (identifier) @class.def)\n(abstract_class_declaration name: (type_identifier) @class.def)\n(function_declaration name: (identifier) @func.def)\n(method_definition name: (property_identifier) @func.def)\n(class_declaration name: (type_identifier) @class.def)\n(variable_declarator name: (identifier) @func.def value: (arrow_function))",
     ),
     (
         "kotlin",
@@ -523,8 +517,9 @@ mod skip_tests {
         std::fs::write(root.join("src/a.py"), "def a():\n    pass\n").unwrap();
         std::fs::write(root.join("node_modules/x/b.js"), "function b() {}\n").unwrap();
         let files: Vec<String> = super::project_files(&root)
+            .unwrap()
             .into_iter()
-            .map(|(p, _)| {
+            .map(|p| {
                 p.strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()

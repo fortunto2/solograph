@@ -24,6 +24,7 @@ MAX_AGE_H="${SOLOGRAPH_REFRESH_MAX_AGE_H:-30}"
 done_line=$(grep -E '^[0-9T:-]+ done — .*\(scope: whole registry\)' "$LOG" | tail -1)
 [ -n "$done_line" ] || { echo "FAIL: the refresh has never finished a run over the whole registry ($LOG)"; exit 1; }
 
+missing=$(echo "$done_line" | sed -n 's/.*(scope: whole registry)\( missing: .*\)/\1/p')
 stamp=${done_line%% *}
 then_s=$(date -j -f %Y-%m-%dT%H:%M:%S "$stamp" +%s 2>/dev/null) ||
     { echo "FAIL: unreadable timestamp in: $done_line"; exit 1; }
@@ -50,4 +51,4 @@ if [ -z "$sessions" ] || ! echo "$sessions" | grep -q ', 0 failed'; then
     echo "FAIL: session sync missing or failed after $stamp: ${sessions:-no sessions line}"
     exit 1
 fi
-echo "OK: ${age_h} h ago — scanned $scanned, unchanged $quiet; ${sessions#* sessions — }"
+echo "OK: ${age_h} h ago — scanned $scanned, unchanged $quiet; ${sessions#* sessions — }$missing"

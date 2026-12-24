@@ -76,3 +76,51 @@ def test_a_run_that_looked_at_nothing_fails(tmp_path):
 def test_a_missing_session_sync_fails(tmp_path):
     code, out = status(tmp_path, whole(2)[:1])
     assert code == 1 and "session" in out, out
+
+
+def nightly(tmp_path: Path, fail: bool) -> tuple[int, str, str]:
+    cli = tmp_path / ".solo/bin/solograph"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("""#!/bin/bash
+echo "$*" >> "$HOME/calls"
+case "$1" in
+sync-sessions) echo "sessions — 1 read, 0 failed";;
+registry) [ "$FAIL" = True ] && exit 1
+    echo "app|$HOME/app"
+    echo "gone|$HOME/gone";;
+esac
+""")
+    cli.chmod(0o755)
+    sysctl = cli.with_name("sysctl")
+    sysctl.write_text("#!/bin/bash\nif [ $2 = hw.ncpu ]; then echo 2; else echo '2 0'; fi\n")
+    sysctl.chmod(0o755)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app/.git").touch()
+    log = tmp_path / "startups/shared/solograph/.refresh.log"
+    log.parent.mkdir(parents=True)
+    result = subprocess.run(
+        ["bash", str(SCRIPT.with_name("refresh-changed.sh"))],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PATH": f"{cli.parent}:/usr/bin:/bin", "FAIL": str(fail)},
+        check=False,
+    )
+    return result.returncode, (tmp_path / "calls").read_text(), log.read_text()
+
+
+def test_sync_before_registry_failure(tmp_path):
+    code, calls, log = nightly(tmp_path, True)
+    assert code == 1 and calls.startswith("sync-sessions\nregistry")
+    assert "sessions —" in log
+
+
+def test_worktree_and_skipped_count(tmp_path):
+    code, calls, log = nightly(tmp_path, False)
+    assert code == 0 and "scan --project app" in calls
+    assert "failed 0, skipped 1 (scope: whole registry)" in log
+    assert log.index("done —") < log.index("sessions —")
+
+
+def test_missing_names(tmp_path):
+    lines = whole(1)
+    lines[0] += " missing: video, studio"
+    assert "missing: video, studio" in status(tmp_path, lines)[1]

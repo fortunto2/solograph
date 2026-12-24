@@ -78,8 +78,8 @@ Usage:
   Every read takes --json: the value the MCP tool returns (project_info and source_search
   join explain/stats/shared and sources list/tags/related into one answer).
 
-  solograph scan [-p NAME]               merge new checkouts into the registry, then index
-                                         every project; with -p, index just that one
+  solograph scan [-p NAME]               index available projects or just NAME
+    --replace-registry                   allow switching the store to a different registry
   solograph registry                     merge new checkouts into the registry only
   solograph registry --list [--scope F | --only NAMES]   name|path per project, read-only;
                                          --scope keeps the names in F's `scope:` list (a
@@ -101,7 +101,7 @@ fn print_registry_report(r: &registry::RefreshReport, path: &Path) {
     println!("✓ {} projects in {}", r.total, path.display());
     for (label, list) in [
         ("added", &r.added),
-        ("removed", &r.removed),
+        ("missing", &r.missing),
         ("name taken", &r.collisions),
         ("foreign, not indexed", &r.foreign),
     ] {
@@ -111,7 +111,7 @@ fn print_registry_report(r: &registry::RefreshReport, path: &Path) {
     }
 }
 
-fn scan(a: &cli::Args) -> Result<()> {
+fn scan(a: &cli::Args, replace: bool) -> Result<()> {
     let reg_path = a.path("registry").unwrap_or_else(registry::default_path);
     let project = a.val("project").map(String::from);
     // `scan` reads the registry; `solograph registry` is what merges new checkouts.
@@ -132,14 +132,10 @@ fn scan(a: &cli::Args) -> Result<()> {
     let Some(reg) = registry::load(&reg_path)? else {
         bail!("Registry not found: {}", reg_path.display())
     };
-    let mut pf = portfolio::Portfolio::open(cli::db_path(a))?;
-    // The registry is the whole truth even when scanning one project.
-    for name in pf.sync_projects(&reg.projects, true)? {
-        println!("  {name}: left the registry, removed");
-    }
     let targets: Vec<&registry::Project> = reg
         .projects
         .iter()
+        .filter(|p| p.available())
         .filter(|p| match project.as_deref() {
             Some(n) => p.name == n,
             None => p.status != registry::FOREIGN,
@@ -150,15 +146,15 @@ fn scan(a: &cli::Args) -> Result<()> {
     {
         bail!("Project not found: {n}");
     }
+    let mut pf = portfolio::Portfolio::open(cli::db_path(a))?;
+    for name in pf.sync_projects(&reg.projects, Some(&reg_path), replace)? {
+        println!("  {name}: removed from index");
+    }
     println!("Scanning {} project(s)\n", targets.len());
     let mut ex = scanner::SymbolExtractor::default();
     let mut failed: Vec<&str> = Vec::new();
     for p in targets {
         let root = Path::new(&p.path);
-        if !root.exists() {
-            println!("  Skipping {} (path not found)", p.name);
-            continue;
-        }
         // One project that cannot be scanned must not stop the rest.
         let r = match pf.scan_project(&p.name, root, &mut ex) {
             Ok(r) => r,
@@ -168,12 +164,17 @@ fn scan(a: &cli::Args) -> Result<()> {
                 continue;
             }
         };
+        let unreadable = if r.unreadable == 0 {
+            String::new()
+        } else {
+            format!(", {} unreadable", r.unreadable)
+        };
         if r.read == 0 && r.removed == 0 {
             // refresh-changed.sh counts these lines; keep the wording.
-            println!("  {}: unchanged", p.name);
+            println!("  {}: unchanged{unreadable}", p.name);
         } else {
             println!(
-                "  {}: {} read, {} unchanged, {} removed, {} symbols",
+                "  {}: {} read, {} unchanged, {} removed, {} symbols{unreadable}",
                 p.name, r.read, r.unchanged, r.removed, r.symbols
             );
         }
@@ -275,7 +276,14 @@ fn main() -> ExitCode {
                 .build()?
                 .block_on(mcp_http::serve(port))
         }),
-        Some("scan") => parsed().and_then(|a| scan(&a)),
+        Some("scan") => {
+            let mut options = rest.to_vec();
+            let replace = options.iter().position(|arg| arg == "--replace-registry");
+            if let Some(i) = replace {
+                options.remove(i);
+            }
+            cli::Args::parse(&options).and_then(|a| scan(&a, replace.is_some()))
+        }
         Some("registry") => parsed().and_then(|a| {
             let path = a.path("registry").unwrap_or_else(registry::default_path);
             if !a.on("list") {

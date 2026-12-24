@@ -6,7 +6,7 @@ MCP server for a portfolio of projects: symbol search across every repository yo
 
 One Rust binary does all of it — the MCP server, every read on the command line, an HTTP API for the sources, the nightly scan. Python is left only for the scrapers that fill the sources index (yt-dlp, Scrapy, Playwright live there).
 
-Everything is SQLite with FTS5: BM25 ranking, Snowball stemming for Russian and English, no graph database, no daemon, no embedding models, no API keys. Each index checks the disk before it answers, so there is no reindex step to forget.
+Everything is SQLite with FTS5: BM25 ranking, Snowball stemming for Russian and English, no graph database, no daemon, no embedding models, no API keys. Code searches use the last scan. Run `solograph scan` to refresh them.
 
 ## What was cut, and why
 
@@ -25,13 +25,33 @@ What stays is what grep cannot do across repositories: one index of every projec
 A prebuilt binary from the [latest release](https://github.com/fortunto2/solograph/releases/latest), macOS (Apple silicon) or Linux (x86_64):
 
 ```bash
-mkdir -p ~/.solo/bin
-curl -fL -o ~/.solo/bin/solograph \
-  https://github.com/fortunto2/solograph/releases/latest/download/solograph-macos-arm64   # or solograph-linux-x86_64
-chmod +x ~/.solo/bin/solograph && ~/.solo/bin/solograph --version
+(
+  set -e
+  mkdir -p ~/.solo/bin
+  tmp=$(mktemp ~/.solo/bin/solograph.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  # On Linux use solograph-linux-x86_64
+  curl -fL -o "$tmp" https://github.com/fortunto2/solograph/releases/latest/download/solograph-macos-arm64
+  chmod 755 "$tmp"
+  mv -f "$tmp" ~/.solo/bin/solograph
+  ~/.solo/bin/solograph --version
+)
 ```
 
-Or from source with a Rust toolchain: `cargo install --git https://github.com/fortunto2/solograph solograph --root ~/.solo`, or `make rust-install` in a clone.
+Or use `make rust-install` in a macOS clone, or install from source with Cargo.
+
+```bash
+(
+  set -e
+  mkdir -p ~/.solo/bin
+  stage=$(mktemp -d ~/.solo/bin/install.XXXXXX)
+  trap 'rm -rf "$stage"' EXIT
+  cargo install --git https://github.com/fortunto2/solograph solograph --root "$stage"
+  if [ "$(uname)" = Darwin ]; then codesign --force --sign - "$stage/bin/solograph"; fi
+  chmod 755 "$stage/bin/solograph"
+  mv -f "$stage/bin/solograph" ~/.solo/bin/solograph
+)
+```
 
 Then hand it to your agent and index your projects:
 
@@ -41,7 +61,7 @@ CODEGRAPH_SCAN_PATH=~/projects ~/.solo/bin/solograph scan     # every git checko
 ~/.solo/bin/solograph symbols "auth middleware"               # what the agent will get
 ```
 
-Sessions need nothing: the index reads `~/.claude/projects` on the first search. For new code by morning, cron or launchd `solograph registry && solograph scan`: `registry` adds checkouts that appeared, `scan` only reads the registry, so a project removed from it on purpose stays out.
+Sessions need nothing: the index reads `~/.claude/projects` on the first search. For new code by morning, cron or launchd `solograph registry && solograph scan`: `registry` adds checkouts that appeared, `scan` only reads the registry, so set `status: excluded` to keep a checkout out and purge its index on the next scan. Missing directories retain their index and `missing_since` until they return. Use `scan --replace-registry` only to deliberately switch a store to a different registry.
 
 ### Your knowledge base
 
@@ -82,7 +102,7 @@ Five always (the table below). The rest are listed only when their store exists:
 | `kb_search` | Markdown knowledge base: title and summary fields weigh above the body; `path` scopes it (`wiki/`), `expand_graph` adds up to 3 [[wikilinked]] pages |
 | `symbol_search` | Where something is defined, across every project: "montage profile" finds `resolve_montage_profile` and `MontageProfile`. With `mode: "map"` and a `project`: a repo map, that project's files ranked for the question, each with the `line: signature` of its definitions, cut to `budget` tokens |
 | `source_search` | Indexed YouTube transcripts (timestamped links), ProductHunt, TrustMRR, Telegram; `related` gives videos sharing a video's topics, no query at all lists the sources and topics |
-| `project_info` | The projects: all of them with stacks and counts, one project's make-up (stack, languages, layers, dependencies), or every project using a `package` |
+| `project_info` | The projects: all of them with stacks and counts, one project's make-up (stack, languages, layers, dependencies), or projects using a `package` in package.json, pyproject.toml, requirements.txt, Package.swift, XcodeGen project.yml, build.gradle.kts or Cargo.toml |
 
 Twelve until 0.17. With tool search on, Claude Code's default, the agent sees only tool names and the server's instructions until it loads a tool, so it picked from twelve bare names, four of them `codegraph_*` for a graph that no longer existed, and solograph sent no instructions. Two months of transcripts from both profiles hold 72 calls: `session_search` 34, `kb_search` 11, `symbol_search` 7, `source_search` 4, the other eight tools 11 between them (`codegraph_shared` and `source_related` none, `web_fetch` one), and 5 calls to tools removed earlier. The tools with similar products are 2-5 (episodic-memory 2, qmd 5, claude-context 4). Now the server says when to reach for each tool (848 characters of instructions), `session_search` and `kb_search` load with the session (`anthropic/alwaysLoad`), the descriptions are 5.6k characters instead of 7.9k, and answers are compact JSON, 13-46% smaller than the indented JSON before. `web_fetch` went with its HTTP client, 113 of the 253 crates in the build, and the binary shrank by 3 MB: Claude Code's own WebFetch and the searxng server's `web_extract` do that job.
 
@@ -260,7 +280,7 @@ solograph sources list | tags | related VIDEO
 solograph explain my-app | deps my-app | stats | shared [react]
 solograph dupes escape                             # names defined in several places
 solograph usage [--days 14]                        # the five numbers, then calls, what found nothing, slowest
-solograph scan [-p my-app]                         # registry merge + index what changed
+solograph scan [-p my-app]                         # read the registry and index what changed
 solograph sync-sessions | index-kb                 # warm an index (searches sync on their own)
 solograph http                                     # sources over HTTP, port 8002
 ```
@@ -269,7 +289,7 @@ Every read takes `--json` and then prints what the matching MCP tool returns, so
 
 Python, for the sources index only: `solograph-cli index-youtube -c GregIsenberg -n 10`, `index-producthunt`, `index-trustmrr`, `source-delete`, and `compact` for the KB inbox.
 
-`scripts/refresh-changed.sh` is the nightly job: registry merge, a scan of every project, session-index sync. It is meant for launchd or cron, and needs only the binary: `SOLOGRAPH_SCOPE="a b"` or a `.solograph.yaml` narrows it, and a name the registry lacks fails the run.
+`scripts/refresh-changed.sh` is the nightly job: session-index sync, registry merge, a scan of each available project. It is meant for launchd or cron, and needs only the binary: `SOLOGRAPH_SCOPE="a b"` or a `.solograph.yaml` narrows it, and a name the registry lacks fails the run.
 
 ## Configuration
 

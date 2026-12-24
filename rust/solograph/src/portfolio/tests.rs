@@ -39,7 +39,7 @@ fn project(tmp: &Path, name: &str, files: &[(&str, &str)]) -> Project {
 
 fn scanned(tmp: &Path, projects: &[Project]) -> Portfolio {
     let mut pf = Portfolio::open(Some(&tmp.join("portfolio.db"))).unwrap();
-    pf.sync_projects(projects, true).unwrap();
+    pf.sync_projects(projects, None, false).unwrap();
     for p in projects {
         pf.scan_project(&p.name, Path::new(&p.path), &mut SymbolExtractor::default())
             .unwrap();
@@ -126,7 +126,8 @@ fn a_second_scan_reads_nothing_and_an_edit_reads_one_file() {
     let t = tempfile::tempdir().unwrap();
     let p = project(t.path(), "video", &VIDEO);
     let mut pf = Portfolio::open(Some(&t.path().join("portfolio.db"))).unwrap();
-    pf.sync_projects(std::slice::from_ref(&p), true).unwrap();
+    pf.sync_projects(std::slice::from_ref(&p), None, false)
+        .unwrap();
     let mut ex = SymbolExtractor::default();
     assert_eq!(
         pf.scan_project("video", Path::new(&p.path), &mut ex)
@@ -214,7 +215,7 @@ fn a_project_dropped_from_the_registry_leaves_the_store() {
             project(t.path(), "b", &[("x.py", "def only_in_b():\n    pass\n")]),
         ],
     );
-    pf.sync_projects(&[a], true).unwrap();
+    pf.sync_projects(&[a], None, false).unwrap();
     assert!(
         pf.search_symbols("only in b", 20, None, None)
             .unwrap()
@@ -326,7 +327,10 @@ fn the_map_puts_the_matching_file_first_with_its_signatures() {
         .repo_map("where is the montage profile", Some("VIDEO"), 3000)
         .unwrap();
     assert_eq!(
-        map,
+        map.replace(
+            &format!(", scanned_at {}", pf.scanned_at("video").unwrap().unwrap()),
+            ""
+        ),
         "# map of video: 2 of 3 files, 1 match \"where is the montage profile\", best first; each line is `line: signature`\n\
          src/montage.py\n  1: class MontageProfile:\n  5: def resolve_montage_profile(name):\n\
          # no query match below: the most referred-to files\n\
@@ -383,4 +387,137 @@ fn a_store_from_before_maps_gains_its_columns_and_is_read_again() {
         .scan_project("video", Path::new(&p.path), &mut SymbolExtractor::default())
         .unwrap();
     assert_eq!(r.read, 0, "migrated once, not on every open");
+}
+
+#[test]
+fn symbol_scope_and_freshness() {
+    let t = tempfile::tempdir().unwrap();
+    let a = project(t.path(), "video", &VIDEO);
+    let mut pf = scanned(t.path(), std::slice::from_ref(&a));
+    let hits = pf
+        .search_symbols("render_frame", 20, Some("VIDEO"), None)
+        .unwrap();
+    assert!(hits[0]["scanned_at"].is_string());
+    assert!(
+        pf.repo_map("render", Some("VIDEO"), 500)
+            .unwrap()
+            .contains("scanned_at")
+    );
+    assert!(pf.explain("video").unwrap().unwrap()["scanned_at"].is_string());
+    assert!(
+        pf.search_symbols("render", 20, Some("absent"), None)
+            .is_err()
+    );
+    assert!(
+        pf.search_symbols("render", 20, None, Some("bogus"))
+            .is_err()
+    );
+    assert!(!pf.dependencies("VIDEO").unwrap().is_empty());
+    assert!(pf.dependencies("absent").is_err());
+    let dupes = |project| {
+        pf.dupes(&super::queries::DupesQuery {
+            matching: None,
+            project: Some(project),
+            min: 1,
+            limit: 20,
+        })
+    };
+    assert!(!dupes("VIDEO").unwrap().is_empty());
+    assert!(dupes("absent").is_err());
+    pf.sync_projects(&[a, project(t.path(), "new", &[])], None, false)
+        .unwrap();
+    assert!(
+        pf.search_symbols("render", 20, Some("new"), None)
+            .unwrap_err()
+            .to_string()
+            .contains("not indexed")
+    );
+}
+
+#[test]
+fn exact_before_cut() {
+    let t = tempfile::tempdir().unwrap();
+    let src = "def configure(): pass\n".repeat(150) + "def config(): pass\n";
+    let pf = scanned(t.path(), &[project(t.path(), "video", &[("a.py", &src)])]);
+    assert_eq!(
+        pf.search_symbols("config", 20, None, None).unwrap()[0]["name"],
+        "config"
+    );
+}
+
+#[test]
+fn typescript_and_v1_upgrade() {
+    let t = tempfile::tempdir().unwrap();
+    let src = "interface Shape {}\ntype Alias = Shape;\nenum Color { Red }\nabstract class Base {}";
+    let a = project(t.path(), "video", &[("a.ts", src), ("b.tsx", src)]);
+    let pf = scanned(t.path(), std::slice::from_ref(&a));
+    pf.db.execute_batch("PRAGMA user_version=1").unwrap();
+    drop(pf);
+    let mut pf = Portfolio::open(Some(&t.path().join("portfolio.db"))).unwrap();
+    let r = pf
+        .scan_project("video", Path::new(&a.path), &mut SymbolExtractor::default())
+        .unwrap();
+    assert_eq!(r.read, 2);
+    for name in ["Shape", "Alias", "Color", "Base"] {
+        assert_eq!(
+            pf.search_symbols(name, 20, None, None).unwrap().len(),
+            2,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn nested_manifests() {
+    let t = tempfile::tempdir().unwrap();
+    let a = project(
+        t.path(),
+        "video",
+        &[
+            ("a/b/package.json", r#"{"dependencies":{"react":"1"}}"#),
+            (
+                "a/b/project.yml",
+                "packages:\n  Stars:\n    url: https://example.org/Stars.git\n",
+            ),
+            (
+                "a/b/Package.swift",
+                r#".package(path: "../Local"), .package(name: "Named", url: "https://example.org/Repo.git", from: "1")"#,
+            ),
+            (
+                "a/b/pyproject.toml",
+                "[project.optional-dependencies]\nx=['extra']\n[dependency-groups]\ndev=['pytest',{include-group='base'}]",
+            ),
+            (
+                "a/b/Cargo.toml",
+                "[target.'cfg(unix)'.dependencies]\nlibc='1'",
+            ),
+        ],
+    );
+    for args in [["init", "-q"], ["add", "a"]] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&a.path)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(
+        Path::new(&a.path).join("package.json"),
+        r#"{"dependencies":{"untracked":"1"}}"#,
+    )
+    .unwrap();
+    let pf = scanned(t.path(), &[a]);
+    for absent in ["untracked", "base"] {
+        assert!(pf.shared_packages(Some(absent)).unwrap().is_empty());
+    }
+    for name in [
+        "react", "Stars", "Local", "Named", "extra", "pytest", "libc",
+    ] {
+        assert!(
+            !pf.shared_packages(Some(name)).unwrap().is_empty(),
+            "{name}"
+        );
+    }
 }

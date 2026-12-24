@@ -67,6 +67,11 @@ impl Portfolio {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "(no stack)".into());
         let mut data = Map::new();
+        let scanned = self.scanned_at(project)?;
+        if scanned.is_none() {
+            data.insert("index".into(), json!("not indexed"));
+        }
+        data.insert("scanned_at".into(), json!(scanned));
         data.insert("name".into(), json!(project));
         data.insert("stack".into(), json!(stack));
         data.insert("description".into(), json!(description.unwrap_or_default()));

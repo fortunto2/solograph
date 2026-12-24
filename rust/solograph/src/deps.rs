@@ -22,57 +22,37 @@ fn pkg(name: impl Into<String>, version: impl Into<String>, source: &'static str
     }
 }
 
-pub fn scan_deps(root: &Path) -> Vec<Package> {
-    let mut out = Vec::new();
-    for f in find_dep_files(root, "package.json") {
-        out.extend(package_json(&f));
-    }
-    let pyproject = root.join("pyproject.toml");
-    if pyproject.exists() {
-        out.extend(pyproject_toml(&pyproject));
-    }
-    let req = root.join("requirements.txt");
-    if req.exists() && !pyproject.exists() {
-        out.extend(requirements_txt(&req));
-    }
-    let swift = root.join("Package.swift");
-    if swift.exists() {
-        out.extend(package_swift(&swift));
-    }
-    for f in find_dep_files(root, "Cargo.toml") {
-        out.extend(cargo_toml(&f));
-    }
-    let gradle = [
-        root.join("app/build.gradle.kts"),
-        root.join("build.gradle.kts"),
-    ]
-    .into_iter()
-    .find(|p| p.exists());
-    if let Some(g) = gradle {
-        out.extend(gradle_kts(&g));
-    }
-    out
+pub fn scan_deps(files: &[PathBuf]) -> Vec<Package> {
+    files
+        .iter()
+        .flat_map(|path| match path.file_name().and_then(|s| s.to_str()) {
+            Some("package.json") => package_json(path),
+            Some("pyproject.toml") => pyproject_toml(path),
+            Some("requirements.txt") => requirements_txt(path),
+            Some("Package.swift") => package_swift(path),
+            Some("project.yml") => xcodegen(path),
+            Some("Cargo.toml") => cargo_toml(path),
+            Some("build.gradle.kts") => gradle_kts(path),
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
-/// The file at the root and one level deep (monorepos).
-fn find_dep_files(root: &Path, filename: &str) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    if root.join(filename).exists() {
-        found.push(root.join(filename));
+fn xcodegen(path: &Path) -> Vec<Package> {
+    #[derive(serde::Deserialize)]
+    struct Spec {
+        packages: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return found;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let skip =
-            ["node_modules", ".next", "dist", "build", "__pycache__"].contains(&name.as_str());
-        if e.path().is_dir() && !name.starts_with('.') && !skip && e.path().join(filename).exists()
-        {
-            found.push(e.path().join(filename));
-        }
-    }
-    found
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_yaml::from_str::<Spec>(&s).ok())
+        .map(|spec| {
+            spec.packages
+                .into_keys()
+                .map(|name| pkg(name, "", "spm"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn lstrip<'a>(s: &'a str, chars: &str) -> &'a str {
@@ -124,7 +104,23 @@ fn pyproject_toml(path: &Path) -> Vec<Package> {
         .get("project")
         .and_then(|p| p.get("dependencies"))
         .and_then(toml::Value::as_array);
-    for dep in deps.into_iter().flatten().filter_map(toml::Value::as_str) {
+    let groups = [
+        data.get("project")
+            .and_then(|p| p.get("optional-dependencies")),
+        data.get("dependency-groups"),
+    ];
+    let extras = groups
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table)
+        .flat_map(|g| g.values())
+        .filter_map(toml::Value::as_array);
+    for dep in deps
+        .into_iter()
+        .chain(extras)
+        .flatten()
+        .filter_map(toml::Value::as_str)
+    {
         let (name, version) = split_requirement(dep);
         out.push(pkg(name, version, "pip"));
     }
@@ -166,7 +162,7 @@ fn requirements_txt(path: &Path) -> Vec<Package> {
 }
 
 static SPM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\.package\(url:\s*"https?://[^/]+/[^/]+/([^"]+)""#).expect("static regex")
+    Regex::new(r#"\.package\(\s*(?:url|path|name)\s*:\s*"([^"]+)""#).expect("static regex")
 });
 static GRADLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"implementation\("([^:]+):([^:]+):([^"]+)"\)"#).expect("static regex")
@@ -179,7 +175,14 @@ fn package_swift(path: &Path) -> Vec<Package> {
     // `.git` is a suffix, removed once. deps.py used rstrip(".git"), which strips
     // any trailing '.', 'g', 'i', 't' — "swift-log" came out "swift-lo".
     SPM.captures_iter(&text)
-        .map(|c| pkg(c[1].strip_suffix(".git").unwrap_or(&c[1]), "", "spm"))
+        .map(|c| {
+            let name = c[1]
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            pkg(name.strip_suffix(".git").unwrap_or(name), "", "spm")
+        })
         .collect()
 }
 
@@ -201,12 +204,19 @@ fn cargo_toml(path: &Path) -> Vec<Package> {
         return Vec::new();
     };
     let ws_deps = data.get("workspace").and_then(|w| w.get("dependencies"));
-    let sections = [
+    let mut sections = vec![
         data.get("dependencies"),
         data.get("dev-dependencies"),
         data.get("build-dependencies"),
         ws_deps,
     ];
+    if let Some(targets) = data.get("target").and_then(toml::Value::as_table) {
+        for t in targets.values() {
+            sections.extend(
+                ["dependencies", "dev-dependencies", "build-dependencies"].map(|k| t.get(k)),
+            );
+        }
+    }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for section in sections
@@ -269,10 +279,11 @@ mod tests {
             "[dependencies]\nserde = \"1\"\nlocal = { path = \"../x\" }\n[workspace.dependencies]\nserde = \"2\"\n",
         )
         .unwrap();
-        let got: Vec<(String, String, &str)> = scan_deps(dir.path())
-            .into_iter()
-            .map(|p| (p.name, p.version, p.source))
-            .collect();
+        let got: Vec<(String, String, &str)> =
+            scan_deps(&crate::scanner::project_files(dir.path()).unwrap())
+                .into_iter()
+                .map(|p| (p.name, p.version, p.source))
+                .collect();
         assert!(got.contains(&("requests".into(), "2".into(), "pip")));
         assert!(got.contains(&("numpy".into(), "".into(), "pip")));
         assert!(got.contains(&("serde".into(), "1".into(), "cargo")));

@@ -15,6 +15,7 @@ pub struct Project {
     pub path: String,
     #[serde(default = "active")]
     pub status: String,
+    pub missing_since: Option<String>,
     #[serde(default)]
     pub stacks: Vec<String>,
     #[serde(default)]
@@ -27,6 +28,13 @@ pub struct Project {
     pub description: Option<String>,
     #[serde(default)]
     pub prd_path: Option<String>,
+}
+
+pub const EXCLUDED: &str = "excluded";
+impl Project {
+    pub fn available(&self) -> bool {
+        self.status != EXCLUDED && self.missing_since.is_none()
+    }
 }
 
 fn active() -> String {
@@ -84,6 +92,7 @@ pub fn listing(reg: &Registry, scope: Option<&[String]>) -> Result<Vec<String>> 
     Ok(reg
         .projects
         .iter()
+        .filter(|p| p.available())
         .filter(|p| match scope {
             Some(names) => names.contains(&p.name),
             None => p.status != FOREIGN,
@@ -123,6 +132,9 @@ pub fn to_yaml(reg: &Registry) -> String {
             q(&p.path),
             q(&p.status)
         );
+        if let Some(since) = &p.missing_since {
+            y += &format!("  missing_since: {}\n", q(since));
+        }
         if p.stacks.is_empty() {
             y += "  stacks: []\n";
         } else {
@@ -381,13 +393,14 @@ fn project_info(dir: &Path, status: &str) -> Project {
         last_commit: last_commit(dir),
         description: Some(description(dir)),
         prd_path: None,
+        missing_since: None,
     }
 }
 
 #[derive(Debug, Default)]
 pub struct RefreshReport {
     pub added: Vec<String>,
-    pub removed: Vec<String>,
+    pub missing: Vec<String>,
     pub collisions: Vec<String>,
     /// Added with status `foreign`: listed, not indexed.
     pub foreign: Vec<String>,
@@ -413,7 +426,42 @@ pub fn resolve_scan_paths(env: Option<String>, recorded: Option<String>) -> Vec<
 
 /// Bring the registry up to date with the disk without losing what was put there.
 pub fn refresh(path: &Path, scan_paths: Option<Vec<PathBuf>>) -> Result<RefreshReport> {
-    let existing = load(path)?.unwrap_or_default();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.with_extension("yaml.lock"))?;
+    lock.lock()?;
+    for _ in 0..3 {
+        let before = revision(path)?;
+        let existing = load(path)?.unwrap_or_default();
+        if let Some(report) = refresh_once(path, scan_paths.clone(), before, existing)? {
+            return Ok(report);
+        }
+    }
+    anyhow::bail!(
+        "registry changed repeatedly during refresh: {}",
+        path.display()
+    )
+}
+
+type Revision = Option<(std::time::SystemTime, u64)>;
+fn revision(path: &Path) -> Result<Revision> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some((m.modified()?, m.len()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn refresh_once(
+    path: &Path,
+    scan_paths: Option<Vec<PathBuf>>,
+    before: Revision,
+    existing: Registry,
+) -> Result<Option<RefreshReport>> {
     let scan_paths = scan_paths.unwrap_or_else(|| {
         resolve_scan_paths(
             std::env::var("CODEGRAPH_SCAN_PATH").ok(),
@@ -422,10 +470,12 @@ pub fn refresh(path: &Path, scan_paths: Option<Vec<PathBuf>>) -> Result<RefreshR
     });
     let mut report = RefreshReport::default();
     let mut kept: Vec<Project> = Vec::new();
-    for p in existing.projects {
+    for mut p in existing.projects {
         let d = PathBuf::from(&p.path);
-        if !d.exists() {
-            report.removed.push(p.name);
+        if !d.is_dir() {
+            p.missing_since
+                .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
+            kept.push(p);
             continue;
         }
         let fresh = project_info(&d, &p.status);
@@ -453,6 +503,17 @@ pub fn refresh(path: &Path, scan_paths: Option<Vec<PathBuf>>) -> Result<RefreshR
             }
             let name = file_name(&d);
             if known_names.contains(&name) {
+                if let Some(p) = kept
+                    .iter_mut()
+                    .find(|p| p.name == name && p.missing_since.is_some())
+                {
+                    *p = Project {
+                        prd_path: p.prd_path.take(),
+                        ..project_info(&d, &p.status)
+                    };
+                    known_paths.insert(key);
+                    continue;
+                }
                 report.collisions.push(key);
                 continue;
             }
@@ -484,9 +545,18 @@ pub fn refresh(path: &Path, scan_paths: Option<Vec<PathBuf>>) -> Result<RefreshR
         olds.sort();
         let excess = olds.len().saturating_sub(KEEP_BACKUPS);
         for old in &olds[..excess] {
-            std::fs::remove_file(old)?;
+            if let Err(e) = std::fs::remove_file(old)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
         }
     }
+    report.missing = kept
+        .iter()
+        .filter(|p| p.missing_since.is_some() && p.status != EXCLUDED)
+        .map(|p| p.name.clone())
+        .collect();
     let reg = Registry {
         projects: kept,
         scan_path: Some(
@@ -502,16 +572,17 @@ pub fn refresh(path: &Path, scan_paths: Option<Vec<PathBuf>>) -> Result<RefreshR
                 .to_string(),
         ),
     };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     // Written aside and renamed: a reader never sees a half-written registry,
     // which parsed as zero projects and pruned the whole portfolio.
-    let tmp = path.with_extension("yaml.tmp");
+    let tmp = path.with_extension(format!("yaml.{}.tmp", std::process::id()));
     std::fs::write(&tmp, to_yaml(&reg))?;
+    if revision(path)? != before {
+        std::fs::remove_file(tmp)?;
+        return Ok(None);
+    }
     std::fs::rename(&tmp, path)?;
     report.total = reg.projects.len();
-    Ok(report)
+    Ok(Some(report))
 }
 
 #[cfg(test)]

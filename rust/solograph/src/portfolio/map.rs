@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
-use super::{Portfolio, not_found};
+use super::Portfolio;
 use crate::text::{split_identifier, terms_of};
 
 /// Tokens a map may take unless the caller says otherwise.
@@ -342,9 +342,7 @@ impl Portfolio {
     /// The repo map for `query` (empty: the most referred-to files) over one
     /// project, or over every project when `project` is None.
     pub fn repo_map(&self, query: &str, project: Option<&str>, budget: usize) -> Result<String> {
-        let project = project
-            .map(|p| self.resolve(p)?.ok_or_else(|| anyhow!(not_found(p))))
-            .transpose()?;
+        let project = project.map(|p| self.indexed(p)).transpose()?;
         let scope = if project.is_some() {
             " WHERE f.project = ?1"
         } else {
@@ -389,7 +387,27 @@ impl Portfolio {
         }
         let terms = query_terms(query);
         let ranked = rank(&files, &terms);
-        Ok(render(&files, &ranked, query, project.as_deref(), budget))
+        let stamp = match project.as_deref() {
+            Some(p) => self.scanned_at(p)?.map(|s| format!(", scanned_at {s}")),
+            None => self
+                .db
+                .query_row("SELECT min(scanned_at) FROM projects", [], |r| {
+                    r.get::<_, Option<String>>(0)
+                })?
+                .map(|s| format!(", oldest scanned_at {s}")),
+        }
+        .unwrap_or_default();
+        let mut map = render(
+            &files,
+            &ranked,
+            query,
+            project.as_deref(),
+            budget.saturating_sub(tokens(&stamp)),
+        );
+        if let Some(end) = map.find('\n') {
+            map.insert_str(end, &stamp);
+        }
+        Ok(map)
     }
 }
 
