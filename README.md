@@ -94,7 +94,7 @@ The scrapers are a separate, optional Python CLI: `uv tool install --editable .`
 
 ## MCP tools
 
-Five always (the table below). The rest are listed only when their store exists: two with a brain KB, and on stdio only, four over the mail index, four over the metrics db and one over the people graph (sections below).
+Five always (the table below). The rest are listed only when their store exists: two with a brain KB, and on stdio only, five over the mail index, four over the metrics db and one over the people graph (sections below).
 
 | Tool | What it answers |
 |------|-----------------|
@@ -147,7 +147,7 @@ solograph mail search "invoice from:acme newer_than:30d"   # = solomail search .
 solograph mail sync                                         # = solomail sync
 ```
 
-The MCP tools `mail_search`, `mail_people`, `mail_graph` and `mail_inbox` (solomail's four, all read-only) are listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. `mail_search` adds a `coverage` block when a mailbox was last synced over a day ago or is half imported. Setup, accounts, tokens and how sync works: solomail's README.
+The MCP tools `mail_search`, `mail_people`, `mail_graph`, `mail_inbox` and `mail_attachment` (solomail's five) are listed only once the index exists, and only on stdio: `mcp-http` never serves mail, whatever `SOLOGRAPH_MCP_WRITE` says. None of them changes the mailbox; the first four read the local index, `mail_attachment` downloads from Gmail and saves the file to a local folder. `mail_search` adds a `coverage` block when a mailbox was last synced over a day ago or is half imported. Setup, accounts, tokens and how sync works: solomail's README.
 
 ### Metrics and people (0.23.8, 0.23.12)
 
